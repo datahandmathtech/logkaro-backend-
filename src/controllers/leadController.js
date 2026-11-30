@@ -718,18 +718,26 @@ const convertToBooking = asyncHandler(async (req, res) => {
         advancePayment, advancePaymentDate, paymentMode, paymentReference, termsAndConditions,
         notes, adminOverrideReason, bankAccountId, paymentScreenshot
     } = req.body;
-    
-    const lead = await Lead.findById(req.params.id);
+
+    // Atomic check-and-lock so concurrent / double-click confirms cannot create duplicate bookings/advances
+    const lead = await Lead.findOneAndUpdate(
+        { _id: req.params.id, status: { $nin: ['Confirmed', 'Converting', 'Converted'] } },
+        { $set: { status: 'Converting' } },
+        { new: false }
+    );
     if (!lead) {
-        res.status(404);
-        throw new Error('Lead not found');
+        const existing = await Lead.findById(req.params.id).select('status').lean();
+        if (!existing) {
+            res.status(404);
+            throw new Error('Lead not found');
+        }
+        res.status(409);
+        throw new Error(existing.status === 'Converting' ? 'Booking confirmation is already in progress, please wait.' : 'Lead is already confirmed');
     }
 
-    if (lead.status === 'Confirmed') {
-        res.status(400);
-        throw new Error('Lead is already confirmed');
-    }
+    const originalStatus = lead.status || 'New';
 
+    try {
     const advance = Number(advancePayment) || 0;
     if (advance <= 0 && !adminOverrideReason) {
         res.status(400);
@@ -824,7 +832,7 @@ const convertToBooking = asyncHandler(async (req, res) => {
 
         const effectiveModeLabel = isCash ? 'Cash' : (bank?.bankName || paymentMode || 'Cash');
 
-        await LedgerEntry.create({
+        const advLedger = await LedgerEntry.create({
             client: client._id,
             company: lead.company,
             type: 'Advance',
@@ -849,8 +857,8 @@ const convertToBooking = asyncHandler(async (req, res) => {
                     leadRef: lead._id,
                     clientRef: client._id,
                     guestName: lead.clientName || '',
-                    sourceId: lead._id,
-                    sourceType: 'LeadAdvance',
+                    sourceId: advLedger._id,
+                    sourceType: 'LedgerEntry',
                     date: advancePaymentDate ? new Date(advancePaymentDate) : new Date(),
                     createdBy: req.user ? req.user._id : null
                 });
@@ -874,13 +882,12 @@ const convertToBooking = asyncHandler(async (req, res) => {
                 description: `Advance Payment Received - ${lead.clientName}`,
                 leadRef: lead._id,
                 clientRef: client._id,
-                sourceId: lead._id,
-                sourceType: 'LeadAdvance',
+                sourceId: advLedger._id,
+                sourceType: 'LedgerEntry',
                 date: advancePaymentDate ? new Date(advancePaymentDate) : new Date(),
                 createdBy: req.user ? req.user._id : null
             });
-            bank.currentBalance += advance;
-            await bank.save();
+            await BankAccount.findByIdAndUpdate(bank._id, { $inc: { currentBalance: advance } });
         }
     }
 
@@ -1007,6 +1014,12 @@ const convertToBooking = asyncHandler(async (req, res) => {
         lead,
         createdDutiesCount: 0
     });
+    } catch (convErr) {
+        try {
+            await Lead.findByIdAndUpdate(lead._id, { $set: { status: originalStatus } }, { timestamps: false });
+        } catch (_) {}
+        throw convErr;
+    }
 });
 
 // @desc    Add a remark to a lead

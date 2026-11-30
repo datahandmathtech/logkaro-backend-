@@ -234,15 +234,20 @@ const addCashTransaction = asyncHandler(async (req, res) => {
                     clientDoc.balance = Math.max(0, (Number(clientDoc.balance) || 0) - numAmount);
                     await clientDoc.save();
                 }
-                await LedgerEntry.create({
+                const createdCashLedger = await LedgerEntry.create({
                     client: resolvedClientId,
                     company,
                     type: category === 'Advance Payment' || category === 'Guest Advance / Fare' ? 'Advance' : 'Payment',
                     amount: numAmount,
                     date: txDate,
                     description: `Payment received${resolvedBooking ? ` for ${resolvedBooking.bookingId}` : ''} via Cash${reference ? ` (Ref: ${reference})` : ''}`,
-                    referenceId: resolvedBooking ? resolvedBooking._id : tx._id
+                    referenceId: resolvedBooking ? resolvedBooking._id : tx._id,
+                    bankName: 'Cash',
+                    paymentMode: 'Cash'
                 });
+                tx.sourceId = createdCashLedger._id;
+                tx.sourceType = 'LedgerEntry';
+                await tx.save();
             }
         } catch (syncErr) {
             console.error('Error syncing direct cash entry to booking/client ledger:', syncErr);

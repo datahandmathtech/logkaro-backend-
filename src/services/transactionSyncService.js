@@ -107,8 +107,9 @@ const recordFinancialTransaction = async ({
             }
 
             if (bank) {
-                bank.currentBalance = (bank.currentBalance || 0) + (type === 'OUT' ? -numAmount : numAmount);
-                await bank.save();
+                await BankAccount.findByIdAndUpdate(bank._id, {
+                    $inc: { currentBalance: type === 'OUT' ? -numAmount : numAmount }
+                });
 
                 const bankTx = await BankTransaction.create({
                     company: companyId,

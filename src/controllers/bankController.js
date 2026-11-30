@@ -266,15 +266,20 @@ const addBankTransaction = asyncHandler(async (req, res) => {
                     clientDoc.balance = Math.max(0, (Number(clientDoc.balance) || 0) - numAmount);
                     await clientDoc.save();
                 }
-                await LedgerEntry.create({
+                const createdLedger = await LedgerEntry.create({
                     client: resolvedClientId,
                     company,
                     type: category === 'Advance Payment' ? 'Advance' : 'Payment',
                     amount: numAmount,
                     date: txDate,
                     description: `Payment received${resolvedBooking ? ` for ${resolvedBooking.bookingId}` : ''} via ${paymentMode || 'UPI / QR Code'} (${bank.bankName})${reference ? ` (Ref: ${reference})` : ''}`,
-                    referenceId: resolvedBooking ? resolvedBooking._id : tx._id
+                    referenceId: resolvedBooking ? resolvedBooking._id : tx._id,
+                    bankName: bank.bankName || '',
+                    paymentMode: bank.bankName || paymentMode || ''
                 });
+                tx.sourceId = createdLedger._id;
+                tx.sourceType = 'LedgerEntry';
+                await tx.save();
             }
         } catch (syncErr) {
             console.error('Error syncing direct bank entry to booking/client ledger:', syncErr);
@@ -383,24 +388,24 @@ const updateBankTransaction = asyncHandler(async (req, res) => {
                 ledgerMatch = await LedgerEntry.findById(tx.sourceId);
             }
             if (!ledgerMatch) {
-                // Match by booking/client and matching oldAmount
+                const matchRefs = [booking._id, ...(booking.lead ? [booking.lead] : [])];
+                ledgerMatch = await LedgerEntry.findOne({
+                    referenceId: { $in: matchRefs },
+                    type: { $in: ['Advance', 'Payment'] },
+                    amount: oldAmount
+                }).sort({ date: -1 });
+            }
+            if (!ledgerMatch) {
+                ledgerMatch = await LedgerEntry.findOne({
+                    referenceId: { $in: refIds },
+                    type: { $in: ['Advance', 'Payment'] },
+                    amount: oldAmount
+                }).sort({ date: -1 });
+            }
+            if (!ledgerMatch) {
                 ledgerMatch = await LedgerEntry.findOne({
                     client: booking.client,
-                    type: { $in: ['Advance', 'Payment'] },
-                    amount: oldAmount
-                });
-            }
-            if (!ledgerMatch) {
-                ledgerMatch = await LedgerEntry.findOne({
-                    referenceId: { $in: refIds },
-                    type: { $in: ['Advance', 'Payment'] },
-                    amount: oldAmount
-                });
-            }
-            if (!ledgerMatch) {
-                // Fallback to any matching advance/payment for this booking
-                ledgerMatch = await LedgerEntry.findOne({
-                    referenceId: { $in: refIds },
+                    referenceId: { $in: [booking._id, booking.lead].filter(Boolean) },
                     type: { $in: ['Advance', 'Payment'] }
                 });
             }

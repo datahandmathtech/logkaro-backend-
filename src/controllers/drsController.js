@@ -181,16 +181,20 @@ const createDRSDuty = asyncHandler(async (req, res) => {
         });
 
         // 3. Advance Payment Entry
+        let createdAdvLedgerId = null;
         if (advance > 0) {
-            await LedgerEntry.create({
+            const advLedger = await LedgerEntry.create({
                 client: client._id,
                 company,
                 type: 'Advance',
                 amount: advance,
                 date: dutyDate,
                 description: `Advance received for Booking ${clientCode} via ${paymentMode || 'Cash'} ${paymentReference ? `(Ref: ${paymentReference})` : ''}`,
-                referenceId: null
+                referenceId: null,
+                bankName: (paymentMode && /cash/i.test(paymentMode)) ? 'Cash' : '',
+                paymentMode: paymentMode || 'Cash'
             });
+            createdAdvLedgerId = advLedger._id;
 
             // 4. Cash / Bank Transaction
             const isCash = (
@@ -211,8 +215,8 @@ const createDRSDuty = asyncHandler(async (req, res) => {
                         description: `Advance Payment Received - ${clientName || 'Guest'} (${clientCode})`,
                         clientRef: client._id,
                         guestName: clientName || '',
-                        sourceId: client._id,
-                        sourceType: 'DRSDuty',
+                        sourceId: advLedger._id,
+                        sourceType: 'LedgerEntry',
                         date: dutyDate,
                         createdBy: req.user ? req.user._id : null
                     });
@@ -225,6 +229,9 @@ const createDRSDuty = asyncHandler(async (req, res) => {
             } else if (bankAccountId) {
                 const bank = await BankAccount.findById(bankAccountId);
                 if (bank) {
+                    advLedger.bankName = bank.bankName || '';
+                    advLedger.paymentMode = bank.bankName || paymentMode || '';
+                    await advLedger.save();
                     await BankTransaction.create({
                         company,
                         bankAccount: bank._id,
@@ -236,13 +243,12 @@ const createDRSDuty = asyncHandler(async (req, res) => {
                         reference: paymentReference || '',
                         description: `Advance Payment Received - ${clientName || 'Guest'} (${clientCode})`,
                         clientRef: client._id,
-                        sourceId: client._id,
-                        sourceType: 'DRSDuty',
+                        sourceId: advLedger._id,
+                        sourceType: 'LedgerEntry',
                         date: dutyDate,
                         createdBy: req.user ? req.user._id : null
                     });
-                    bank.currentBalance += advance;
-                    await bank.save();
+                    await BankAccount.findByIdAndUpdate(bank._id, { $inc: { currentBalance: advance } });
                 }
             }
         }
@@ -357,12 +363,22 @@ const createDRSDuty = asyncHandler(async (req, res) => {
             console.error('Error creating linked Lead from Live DRS booking:', leadErr);
         }
 
-        // Link Ledger Entries to createdBooking
+        // Link Ledger Entries & Financial Transactions to createdBooking
         try {
             await LedgerEntry.updateMany(
                 { client: client._id, referenceId: null, description: { $regex: clientCode } },
                 { $set: { referenceId: createdBooking._id } }
             );
+            if (createdAdvLedgerId) {
+                await BankTransaction.updateMany(
+                    { sourceId: createdAdvLedgerId },
+                    { $set: { bookingRef: createdBooking._id, leadRef: leadId || null } }
+                );
+                await CashTransaction.updateMany(
+                    { sourceId: createdAdvLedgerId },
+                    { $set: { bookingRef: createdBooking._id, leadRef: leadId || null, bookingId: clientCode } }
+                );
+            }
         } catch (ledgerSyncErr) {
             console.error('Error updating ledger reference for direct booking:', ledgerSyncErr);
         }

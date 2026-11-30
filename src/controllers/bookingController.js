@@ -646,6 +646,20 @@ const recordBookingPayment = asyncHandler(async (req, res) => {
         throw new Error('Booking not found');
     }
 
+    // Double-submit guard: prevent accidental duplicate payment hits within 15 seconds
+    const fifteenSecAgo = new Date(Date.now() - 15000);
+    const duplicateRecent = await LedgerEntry.findOne({
+        company: booking.company,
+        referenceId: booking._id,
+        type: 'Payment',
+        amount: paymentAmount,
+        createdAt: { $gte: fifteenSecAgo }
+    }).lean();
+    if (duplicateRecent) {
+        res.status(409);
+        throw new Error('Duplicate payment submission blocked — this payment was just recorded.');
+    }
+
     booking.advancePaid += paymentAmount;
     const payFuelDed = (booking.guestFuelFilled || Number(booking.guestFuelAmount) > 0) ? (Number(booking.guestFuelAmount) || 0) : 0;
     booking.balanceDue = Math.max(0, booking.totalAmount - booking.advancePaid - payFuelDed);
@@ -698,7 +712,7 @@ const recordBookingPayment = asyncHandler(async (req, res) => {
     const effectiveBankLabel = isCash ? 'Cash' : (bank?.bankName || paymentMode || 'Bank');
 
     // Create Ledger Entry
-    await LedgerEntry.create({
+    const payLedger = await LedgerEntry.create({
         client: booking.client,
         company: booking.company,
         type: 'Payment',
@@ -724,8 +738,8 @@ const recordBookingPayment = asyncHandler(async (req, res) => {
                 bookingId: booking.bookingCode || booking.bookingId || '',
                 guestName: booking.clientName || '',
                 clientRef: booking.client || null,
-                sourceId: booking._id,
-                sourceType: 'BookingPayment',
+                sourceId: payLedger._id,
+                sourceType: 'LedgerEntry',
                 date: paymentDate ? new Date(paymentDate) : new Date(),
                 createdBy: req.user ? req.user._id : null
             });
@@ -745,13 +759,12 @@ const recordBookingPayment = asyncHandler(async (req, res) => {
                 description: `Payment Received - ${booking.clientName}`,
                 bookingRef: booking._id,
                 clientRef: booking.client || null,
-                sourceId: booking._id,
-                sourceType: 'BookingPayment',
+                sourceId: payLedger._id,
+                sourceType: 'LedgerEntry',
                 date: paymentDate ? new Date(paymentDate) : new Date(),
                 createdBy: req.user ? req.user._id : null
             });
-            bank.currentBalance = (bank.currentBalance || 0) + paymentAmount;
-            await bank.save();
+            await BankAccount.findByIdAndUpdate(bank._id, { $inc: { currentBalance: paymentAmount } });
         }
     } catch (paymentSyncErr) {
         console.error('Error syncing payment to Cash/Bank Book:', paymentSyncErr);

@@ -8,6 +8,69 @@ const asyncHandler = require('express-async-handler');
 
 const mongoose = require('mongoose');
 
+const isSameDayUTC = (d1, d2) => {
+    if (!d1 || !d2) return false;
+    try {
+        return new Date(d1).toISOString().slice(0, 10) === new Date(d2).toISOString().slice(0, 10);
+    } catch { return false; }
+};
+
+const findLinkedFinancialTx = async ({ Model, entry, booking, oldAmount, oldBankName, oldDate }) => {
+    // 1. Direct explicit link to this LedgerEntry
+    let found = await Model.findOne({
+        $or: [
+            { sourceId: entry._id },
+            { referenceId: entry._id },
+            ...(entry.sourceId ? [{ _id: entry.sourceId }] : [])
+        ]
+    });
+    if (found) return found;
+
+    // 2. Match via booking/lead referenceId + exact oldAmount (strictly ignoring null-only restriction so BookingPayment & LeadAdvance match!)
+    const refIds = [];
+    if (entry.referenceId) refIds.push(entry.referenceId);
+    if (booking?._id) refIds.push(booking._id);
+    if (booking?.lead) refIds.push(booking.lead);
+
+    if (refIds.length > 0) {
+        const candidates = await Model.find({
+            $or: [
+                { bookingRef: { $in: refIds } },
+                { leadRef: { $in: refIds } },
+                { sourceId: { $in: refIds } }
+            ],
+            type: 'IN',
+            amount: oldAmount
+        }).sort({ date: -1, createdAt: -1 });
+
+        if (candidates.length === 1) return candidates[0];
+        if (candidates.length > 1) {
+            const targetCat = entry.type === 'Advance' ? 'Booking Advance' : 'Booking Payment';
+            const scored = candidates.find(c =>
+                isSameDayUTC(c.date, oldDate) &&
+                (!oldBankName || !c.bankName || String(c.bankName).toLowerCase() === String(oldBankName).toLowerCase()) &&
+                (!c.category || c.category === targetCat)
+            ) || candidates.find(c => isSameDayUTC(c.date, oldDate))
+              || candidates.find(c => !c.category || c.category === targetCat)
+              || candidates[0];
+            if (scored) return scored;
+        }
+    }
+
+    // 3. Final fallback by clientRef + oldAmount + date
+    if (entry.client) {
+        const clientCandidates = await Model.find({
+            clientRef: entry.client,
+            type: 'IN',
+            amount: oldAmount
+        }).sort({ date: -1, createdAt: -1 });
+        if (clientCandidates.length > 0) {
+            return clientCandidates.find(c => isSameDayUTC(c.date, oldDate)) || clientCandidates[0];
+        }
+    }
+    return null;
+};
+
 const getPeriodDateRange = (year, month) => {
     if (!year || year === 'all') return null;
     const y = Number(year);
@@ -380,12 +443,11 @@ const addPayment = asyncHandler(async (req, res) => {
                         description: description || `Payment Received - ${client.agencyName || client.name}`,
                         clientRef: client._id,
                         sourceId: entry._id,
-                        sourceType: 'ClientPayment',
+                        sourceType: 'LedgerEntry',
                         date: date || Date.now(),
                         createdBy: req.user ? req.user._id : null
                     });
-                    bank.currentBalance = (bank.currentBalance || 0) + numAmount;
-                    await bank.save();
+                    await BankAccount.findByIdAndUpdate(bank._id, { $inc: { currentBalance: numAmount } });
                 }
             } catch (bankErr) {
                 console.error('Error recording bank transaction for client payment:', bankErr);
@@ -471,6 +533,9 @@ const updateLedgerEntry = asyncHandler(async (req, res) => {
     const oldAmount = Number(entry.amount) || 0;
     const newAmount = amount !== undefined && amount !== '' ? Number(amount) : oldAmount;
     const diff = newAmount - oldAmount;
+    const oldDate = entry.date;
+    const oldBankName = entry.bankName || '';
+    const oldPaymentMode = entry.paymentMode || '';
     const parsedDate = date ? new Date(date) : entry.date;
 
     // Update Client totals if amount changed
@@ -490,7 +555,7 @@ const updateLedgerEntry = asyncHandler(async (req, res) => {
     if (bankName) entry.bankName = bankName;
     if (description) {
         entry.description = description;
-    } else if (paymentMode || reference) {
+    } else if (paymentMode || reference || bankName) {
         const modeLabel = bankName || paymentMode || 'Payment';
         const refLabel = reference ? ` (Ref: ${reference})` : '';
         entry.description = `${entry.type} received via ${modeLabel}${refLabel}`;
@@ -524,6 +589,9 @@ const updateLedgerEntry = asyncHandler(async (req, res) => {
             }
             if (entry.type === 'Advance' && bankName) {
                 bkgUpdates.bankName = bankName;
+            }
+            if (entry.type === 'Advance' && bankAccountId) {
+                bkgUpdates.bankAccount = bankAccountId;
             }
             if (date && entry.type === 'Advance') {
                 bkgUpdates.advanceDate = parsedDate;
@@ -565,73 +633,87 @@ const updateLedgerEntry = asyncHandler(async (req, res) => {
             } catch (fErr) {
                 console.error('Error syncing fuel entry:', fErr);
             }
-        } else {
-            const isCash = (paymentMode && /cash/i.test(paymentMode)) || (bankName && /cash/i.test(bankName));
+        } else if (entry.type === 'Advance' || entry.type === 'Payment') {
+            const isCashNow = Boolean((paymentMode && /cash/i.test(paymentMode)) || (bankName && /cash/i.test(bankName)));
 
-            if (isCash) {
-                let cashTx = await CashTransaction.findOne({
-                    $or: [
-                        { sourceId: entry._id },
-                        { referenceId: entry._id },
-                        ...(entry.sourceId ? [{ _id: entry.sourceId }] : [])
-                    ]
-                });
-                if (!cashTx && booking) {
-                    cashTx = await CashTransaction.findOne({
-                        bookingRef: booking._id,
-                        amount: oldAmount
-                    });
+            const existingCashTx = await findLinkedFinancialTx({ Model: CashTransaction, entry, booking, oldAmount, oldBankName, oldDate });
+            const existingBankTx = await findLinkedFinancialTx({ Model: BankTransaction, entry, booking, oldAmount, oldBankName, oldDate });
+
+            if (isCashNow) {
+                // If switched from Bank -> Cash: remove old BankTransaction and revert its bank balance cleanly!
+                if (existingBankTx) {
+                    if (existingBankTx.bankAccount) {
+                        await BankAccount.findByIdAndUpdate(existingBankTx.bankAccount, { $inc: { currentBalance: -(Number(existingBankTx.amount) || oldAmount) } });
+                    }
+                    await existingBankTx.deleteOne();
                 }
-                if (!cashTx && booking) {
-                    cashTx = await CashTransaction.findOne({
-                        bookingRef: booking._id
-                    }).sort({ date: -1 });
-                }
-                if (cashTx) {
-                    cashTx.amount = newAmount;
-                    if (date) cashTx.date = parsedDate;
-                    if (reference) cashTx.reference = reference;
-                    await cashTx.save();
+
+                if (existingCashTx) {
+                    existingCashTx.amount = newAmount;
+                    if (date) existingCashTx.date = parsedDate;
+                    if (reference !== undefined) existingCashTx.reference = reference;
+                    existingCashTx.sourceId = entry._id;
+                    existingCashTx.sourceType = 'LedgerEntry';
+                    await existingCashTx.save();
                     if (diff !== 0) {
-                        await Company.findByIdAndUpdate(cashTx.company, { $inc: { cashBalance: diff } });
+                        await Company.findByIdAndUpdate(existingCashTx.company, { $inc: { cashBalance: diff } });
+                    }
+                } else {
+                    const compId = booking?.company || entry.company;
+                    await CashTransaction.create({
+                        company: compId,
+                        type: 'IN',
+                        amount: newAmount,
+                        category: entry.type === 'Advance' ? 'Booking Advance' : 'Booking Payment',
+                        reference: reference || '',
+                        description: `${entry.type === 'Advance' ? 'Advance Payment' : 'Payment'} Received${booking?.clientName ? ` - ${booking.clientName}` : ''}`,
+                        bookingRef: booking?._id || null,
+                        leadRef: booking?.lead || (entry.type === 'Advance' ? entry.referenceId : null),
+                        guestName: booking?.clientName || '',
+                        clientRef: entry.client || null,
+                        date: parsedDate || new Date(),
+                        sourceId: entry._id,
+                        sourceType: 'LedgerEntry',
+                        createdBy: req.user?._id || null
+                    });
+                    if (compId) {
+                        await Company.findByIdAndUpdate(compId, { $inc: { cashBalance: newAmount } });
                     }
                 }
             } else {
-                let bankTx = await BankTransaction.findOne({
-                    $or: [
-                        { sourceId: entry._id },
-                        { referenceId: entry._id },
-                        ...(entry.sourceId ? [{ _id: entry.sourceId }] : [])
-                    ]
-                });
-                if (!bankTx && booking) {
-                    bankTx = await BankTransaction.findOne({
-                        bookingRef: booking._id,
-                        amount: oldAmount,
-                        type: 'IN',
-                        $or: [{ sourceId: null }, { sourceId: { $exists: false } }]
-                    });
-                }
-                if (bankTx) {
-                    const oldBankAccountId = bankTx.bankAccount ? String(bankTx.bankAccount) : '';
-                    bankTx.amount = newAmount;
-                    if (date) bankTx.date = parsedDate;
-                    if (bankName) bankTx.bankName = bankName;
-                    if (bankAccountId) bankTx.bankAccount = bankAccountId;
-                    if (paymentMode) bankTx.paymentMode = paymentMode;
-                    if (reference) bankTx.reference = reference;
-                    if (!bankTx.sourceId) bankTx.sourceId = entry._id;
-                    await bankTx.save();
-                    const newBankAccountId = bankTx.bankAccount ? String(bankTx.bankAccount) : '';
-                    if (oldBankAccountId && newBankAccountId && oldBankAccountId !== newBankAccountId) {
-                        // Bank changed: move full amount from old account to new account
-                        await BankAccount.findByIdAndUpdate(oldBankAccountId, { $inc: { currentBalance: -oldAmount } });
-                        await BankAccount.findByIdAndUpdate(newBankAccountId, { $inc: { currentBalance: newAmount } });
-                    } else if (diff !== 0) {
-                        await BankAccount.findByIdAndUpdate(bankTx.bankAccount, { $inc: { currentBalance: diff } });
+                // Target is Bank Account!
+                // If switched from Cash -> Bank: remove old CashTransaction and revert Company cash balance cleanly!
+                if (existingCashTx) {
+                    if (existingCashTx.company) {
+                        await Company.findByIdAndUpdate(existingCashTx.company, { $inc: { cashBalance: -(Number(existingCashTx.amount) || oldAmount) } });
                     }
-                } else if (bankAccountId && (entry.type === 'Advance' || entry.type === 'Payment')) {
-                    // Payment had no Bank Book entry yet -> create it (back-dated to the payment date)
+                    await existingCashTx.deleteOne();
+                }
+
+                if (existingBankTx) {
+                    const oldBankAccountId = existingBankTx.bankAccount ? String(existingBankTx.bankAccount) : '';
+                    const prevTxAmt = Number(existingBankTx.amount) || oldAmount;
+                    const resolvedBankId = bankAccountId ? String(bankAccountId) : oldBankAccountId;
+
+                    existingBankTx.amount = newAmount;
+                    if (date) existingBankTx.date = parsedDate;
+                    if (bankName) existingBankTx.bankName = bankName;
+                    if (bankAccountId) existingBankTx.bankAccount = bankAccountId;
+                    if (paymentMode) existingBankTx.paymentMode = paymentMode;
+                    if (reference !== undefined) existingBankTx.reference = reference;
+                    existingBankTx.sourceId = entry._id;
+                    existingBankTx.sourceType = 'LedgerEntry';
+                    if (booking?._id && !existingBankTx.bookingRef) existingBankTx.bookingRef = booking._id;
+                    await existingBankTx.save();
+
+                    if (oldBankAccountId && resolvedBankId && oldBankAccountId !== resolvedBankId) {
+                        // Bank account changed (e.g. HDFC -> ICICI): move full amount cleanly!
+                        await BankAccount.findByIdAndUpdate(oldBankAccountId, { $inc: { currentBalance: -prevTxAmt } });
+                        await BankAccount.findByIdAndUpdate(resolvedBankId, { $inc: { currentBalance: newAmount } });
+                    } else if (newAmount !== prevTxAmt && resolvedBankId) {
+                        await BankAccount.findByIdAndUpdate(resolvedBankId, { $inc: { currentBalance: newAmount - prevTxAmt } });
+                    }
+                } else if (bankAccountId) {
                     const acc = await BankAccount.findById(bankAccountId).select('company bankName').lean();
                     if (acc) {
                         await BankTransaction.create({
@@ -641,10 +723,11 @@ const updateLedgerEntry = asyncHandler(async (req, res) => {
                             type: 'IN',
                             amount: newAmount,
                             category: entry.type === 'Advance' ? 'Booking Advance' : 'Booking Payment',
-                            paymentMode: paymentMode || 'UPI / QR Code',
+                            paymentMode: paymentMode || oldPaymentMode || 'UPI / QR Code',
                             reference: reference || '',
                             description: `${entry.type === 'Advance' ? 'Advance' : 'Payment'} Received${booking?.clientName ? ` - ${booking.clientName}` : ''}`,
                             bookingRef: booking?._id || null,
+                            leadRef: booking?.lead || null,
                             clientRef: entry.client || null,
                             date: parsedDate || new Date(),
                             sourceId: entry._id,
@@ -681,9 +764,11 @@ const deleteLedgerEntry = asyncHandler(async (req, res) => {
         await client.save();
     }
 
+    let booking = null;
     if (entry.referenceId) {
         const Booking = require('../models/Booking');
-        let booking = await Booking.findById(entry.referenceId);
+        const Lead = require('../models/Lead');
+        booking = await Booking.findById(entry.referenceId);
         if (!booking) booking = await Booking.findOne({ lead: entry.referenceId });
         if (booking) {
             const updatedAdv = Math.max(0, (Number(booking.advancePaid) || 0) - amt);
@@ -693,7 +778,47 @@ const deleteLedgerEntry = asyncHandler(async (req, res) => {
             await Booking.findByIdAndUpdate(booking._id, {
                 $set: { advancePaid: updatedAdv, balanceDue: balDue, paymentStatus: pStatus }
             });
+            if (booking.lead && entry.type === 'Advance') {
+                await Lead.findByIdAndUpdate(booking.lead, { $set: { advancePayment: updatedAdv } }, { timestamps: false });
+            }
         }
+    }
+
+    // Delete linked BankTransaction / CashTransaction and revert balances atomically
+    try {
+        if (entry.type === 'Advance' || entry.type === 'Payment') {
+            const linkedBank = await findLinkedFinancialTx({
+                Model: BankTransaction,
+                entry,
+                booking,
+                oldAmount: amt,
+                oldBankName: entry.bankName || '',
+                oldDate: entry.date
+            });
+            if (linkedBank) {
+                if (linkedBank.bankAccount) {
+                    await BankAccount.findByIdAndUpdate(linkedBank.bankAccount, { $inc: { currentBalance: -(Number(linkedBank.amount) || amt) } });
+                }
+                await linkedBank.deleteOne();
+            } else {
+                const linkedCash = await findLinkedFinancialTx({
+                    Model: CashTransaction,
+                    entry,
+                    booking,
+                    oldAmount: amt,
+                    oldBankName: entry.bankName || '',
+                    oldDate: entry.date
+                });
+                if (linkedCash) {
+                    if (linkedCash.company) {
+                        await Company.findByIdAndUpdate(linkedCash.company, { $inc: { cashBalance: -(Number(linkedCash.amount) || amt) } });
+                    }
+                    await linkedCash.deleteOne();
+                }
+            }
+        }
+    } catch (cleanTxErr) {
+        console.error('Error cleaning linked cash/bank tx on ledger delete:', cleanTxErr);
     }
 
     await entry.deleteOne();
