@@ -63,6 +63,11 @@ const fuelSchema = new mongoose.Schema({
         ref: 'Client',
         default: null
     },
+    booking: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Booking',
+        default: null
+    },
     drsDuty: {
         type: mongoose.Schema.Types.ObjectId,
         ref: 'DRSDuty',
@@ -109,5 +114,6 @@ const fuelSchema = new mongoose.Schema({
 fuelSchema.index({ company: 1, date: 1 });
 fuelSchema.index({ vehicle: 1, date: 1 });
 fuelSchema.index({ attendance: 1 });
+fuelSchema.index({ booking: 1 });
 
 module.exports = mongoose.model('Fuel', fuelSchema);

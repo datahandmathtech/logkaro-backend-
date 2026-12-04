@@ -300,6 +300,36 @@ const getClientLedger = asyncHandler(async (req, res) => {
         const usedBankTxIds = new Set();
         const usedCashTxIds = new Set();
 
+        // Enrich Fuel entries with exact vehicle plate, bookingRef and drsDutyId from Fuel collection
+        const fuelEntryIds = entries
+            .filter(e => e.type === 'Fuel' && e.referenceId)
+            .map(e => e.referenceId);
+        if (fuelEntryIds.length > 0) {
+            try {
+                const Fuel = require('../models/Fuel');
+                const fuelDocs = await Fuel.find({ _id: { $in: fuelEntryIds } })
+                    .populate('vehicle', 'carNumber')
+                    .populate('drsDuty', 'bookingRef bookingId customCarNumber')
+                    .lean();
+                const fuelMap = new Map(fuelDocs.map(f => [String(f._id), f]));
+                for (const entry of entries) {
+                    if (entry.type !== 'Fuel' || !entry.referenceId) continue;
+                    const fDoc = fuelMap.get(String(entry.referenceId));
+                    if (!fDoc) continue;
+                    const rawPlate = fDoc.vehicle?.carNumber || fDoc.drsDuty?.customCarNumber || '';
+                    const cleanPlate = rawPlate ? String(rawPlate).split('#')[0].trim() : '';
+                    if (cleanPlate) entry.vehicleNumber = cleanPlate;
+                    const bRef = fDoc.booking || fDoc.drsDuty?.bookingRef || null;
+                    if (bRef) entry.bookingRef = bRef;
+                    if (fDoc.drsDuty?._id) entry.drsDutyId = fDoc.drsDuty._id;
+                    if (fDoc.drsDuty?.bookingId) entry.bookingCode = fDoc.drsDuty.bookingId;
+                    if (fDoc.fuelType) entry.fuelType = fDoc.fuelType;
+                }
+            } catch (fuelEnrichErr) {
+                console.error('Error enriching fuel ledger entries:', fuelEnrichErr);
+            }
+        }
+
         // Match chronologically (oldest to newest)
         const chronological = [...entries].sort((a, b) => new Date(a.date) - new Date(b.date));
         for (const entry of chronological) {

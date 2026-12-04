@@ -4058,6 +4058,8 @@ const syncFuelToClientLedger = async (fuelEntry) => {
         }
 
         let clientDoc = null;
+        let linkedBooking = null;
+        let duty = null;
         let bkgIdStr = '';
         let carNumStr = '';
 
@@ -4067,72 +4069,110 @@ const syncFuelToClientLedger = async (fuelEntry) => {
             if (v) carNumStr = v.carNumber?.split('#')[0] || '';
         }
 
+        // 0. Direct booking lookup (if fuelEntry already carries booking)
+        if (fuelEntry.booking && mongoose.Types.ObjectId.isValid(fuelEntry.booking)) {
+            linkedBooking = await Booking.findById(fuelEntry.booking);
+            if (linkedBooking) {
+                bkgIdStr = linkedBooking.clientCode || linkedBooking.bookingId || '';
+                if (linkedBooking.client) {
+                    clientDoc = await Client.findById(linkedBooking.client);
+                }
+            }
+        }
+
         // 1. Direct client lookup
-        if (fuelEntry.client && mongoose.Types.ObjectId.isValid(fuelEntry.client)) {
+        if (!clientDoc && fuelEntry.client && mongoose.Types.ObjectId.isValid(fuelEntry.client)) {
             clientDoc = await Client.findById(fuelEntry.client);
         }
 
-        // 2. Lookup via DRS Duty
-        if (!clientDoc && fuelEntry.drsDuty && mongoose.Types.ObjectId.isValid(fuelEntry.drsDuty)) {
-            const duty = await DRSDuty.findById(fuelEntry.drsDuty).populate('bookingRef');
+        // 2. Always check DRS Duty for booking linkage (even when clientDoc is already known)
+        if (fuelEntry.drsDuty && mongoose.Types.ObjectId.isValid(fuelEntry.drsDuty)) {
+            duty = await DRSDuty.findById(fuelEntry.drsDuty).populate('bookingRef');
             if (duty) {
-                bkgIdStr = duty.bookingId || '';
-                if (duty.bookingRef && duty.bookingRef.client) {
-                    clientDoc = await Client.findById(duty.bookingRef.client);
-                } else if (duty.clientName) {
+                if (!linkedBooking && duty.bookingRef && typeof duty.bookingRef === 'object' && duty.bookingRef._id) {
+                    linkedBooking = duty.bookingRef;
+                } else if (!linkedBooking && duty.bookingRef && mongoose.Types.ObjectId.isValid(duty.bookingRef)) {
+                    linkedBooking = await Booking.findById(duty.bookingRef);
+                } else if (!linkedBooking && duty.bookingId) {
+                    linkedBooking = await Booking.findOne({
+                        company: fuelEntry.company,
+                        $or: [{ bookingId: duty.bookingId }, { clientCode: duty.bookingId }]
+                    });
+                }
+                if (!bkgIdStr) {
+                    bkgIdStr = linkedBooking?.clientCode || linkedBooking?.bookingId || duty.bookingId || '';
+                }
+                if (!clientDoc && linkedBooking?.client) {
+                    clientDoc = await Client.findById(linkedBooking.client);
+                } else if (!clientDoc && duty.clientName) {
                     clientDoc = await Client.findOne({
                         company: fuelEntry.company,
-                        name: new RegExp('^' + duty.clientName.trim() + '$', 'i')
+                        name: new RegExp('^' + duty.clientName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i')
                     });
                 }
             }
         }
 
         // 3. Lookup via paymentBy (Guest Name / Booking ID / Mobile)
-        if (!clientDoc && fuelEntry.paymentBy && fuelEntry.paymentBy.trim()) {
+        if ((!clientDoc || !linkedBooking) && fuelEntry.paymentBy && fuelEntry.paymentBy.trim()) {
             const pBy = fuelEntry.paymentBy.trim();
-            // Try matching client by name
-            clientDoc = await Client.findOne({
-                company: fuelEntry.company,
-                name: new RegExp('^' + pBy.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i')
-            });
-
-            // Try matching client by booking code / ID
             if (!clientDoc) {
-                const bkg = await Booking.findOne({
+                clientDoc = await Client.findOne({
                     company: fuelEntry.company,
-                    $or: [{ bookingId: pBy }, { bookingCode: pBy }]
+                    name: new RegExp('^' + pBy.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i')
                 });
-                if (bkg && bkg.client) {
-                    bkgIdStr = bkg.bookingId || bkg.bookingCode || '';
-                    clientDoc = await Client.findById(bkg.client);
+            }
+
+            if (!linkedBooking) {
+                const bkgByCode = await Booking.findOne({
+                    company: fuelEntry.company,
+                    $or: [{ bookingId: pBy }, { clientCode: pBy }]
+                });
+                if (bkgByCode) {
+                    linkedBooking = bkgByCode;
+                    if (!bkgIdStr) bkgIdStr = bkgByCode.clientCode || bkgByCode.bookingId || '';
+                    if (!clientDoc && bkgByCode.client) {
+                        clientDoc = await Client.findById(bkgByCode.client);
+                    }
                 }
             }
         }
 
-        // 4. Fallback: Search DRS duty for same vehicle & date
-        if (!clientDoc && fuelEntry.vehicle && fuelEntry.date) {
-            const fuelDateStr = new Date(fuelEntry.date).toISOString().split('T')[0];
-            const vDoc = await Vehicle.findById(fuelEntry.vehicle);
-            const carNo = vDoc?.carNumber?.split('#')[0] || '';
-            if (carNo) {
-                const duties = await DRSDuty.find({
-                    company: fuelEntry.company,
-                    vehicleNumber: new RegExp(carNo.replace(/\s+/g, ''), 'i'),
-                    date: fuelDateStr
-                }).populate('bookingRef');
+        // 4. Fallback: Search DRS duty for same vehicle & IST date range
+        if ((!clientDoc || !linkedBooking) && fuelEntry.vehicle && fuelEntry.date) {
+            const istFuelDay = DateTime.fromJSDate(new Date(fuelEntry.date)).setZone('Asia/Kolkata');
+            const dayStart = istFuelDay.isValid ? istFuelDay.startOf('day').toJSDate() : new Date(fuelEntry.date);
+            const dayEnd = istFuelDay.isValid ? istFuelDay.endOf('day').toJSDate() : new Date(fuelEntry.date);
+            const dutyFilter = {
+                company: fuelEntry.company,
+                date: { $gte: dayStart, $lte: dayEnd },
+                $or: [{ vehicle: fuelEntry.vehicle }]
+            };
+            if (carNumStr) {
+                dutyFilter.$or.push({ customCarNumber: new RegExp(carNumStr.replace(/[\s-]+/g, '[\\s-]*'), 'i') });
+            }
+            const duties = await DRSDuty.find(dutyFilter).populate('bookingRef');
 
-                if (duties.length > 0) {
-                    const d = duties[0];
-                    bkgIdStr = d.bookingId || '';
-                    if (d.bookingRef && d.bookingRef.client) {
-                        clientDoc = await Client.findById(d.bookingRef.client);
-                    } else if (d.clientName) {
-                        clientDoc = await Client.findOne({
-                            company: fuelEntry.company,
-                            name: new RegExp('^' + d.clientName.trim() + '$', 'i')
-                        });
-                    }
+            const matchedDuty = duties.find(d => d.bookingRef || d.bookingId || d.clientName) || duties[0];
+            if (matchedDuty) {
+                if (!linkedBooking && matchedDuty.bookingRef && typeof matchedDuty.bookingRef === 'object' && matchedDuty.bookingRef._id) {
+                    linkedBooking = matchedDuty.bookingRef;
+                } else if (!linkedBooking && matchedDuty.bookingId) {
+                    linkedBooking = await Booking.findOne({
+                        company: fuelEntry.company,
+                        $or: [{ bookingId: matchedDuty.bookingId }, { clientCode: matchedDuty.bookingId }]
+                    });
+                }
+                if (!bkgIdStr) {
+                    bkgIdStr = linkedBooking?.clientCode || linkedBooking?.bookingId || matchedDuty.bookingId || '';
+                }
+                if (!clientDoc && linkedBooking?.client) {
+                    clientDoc = await Client.findById(linkedBooking.client);
+                } else if (!clientDoc && matchedDuty.clientName) {
+                    clientDoc = await Client.findOne({
+                        company: fuelEntry.company,
+                        name: new RegExp('^' + matchedDuty.clientName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i')
+                    });
                 }
             }
         }
@@ -4140,6 +4180,32 @@ const syncFuelToClientLedger = async (fuelEntry) => {
         if (!clientDoc) {
             console.log(`[syncFuelToClientLedger] No client identified for guest fuel ${fuelEntry._id} (${fuelEntry.paymentBy})`);
             return;
+        }
+
+        // 5. Final booking resolution using client + fuel date overlap (if still missing)
+        if (!linkedBooking && clientDoc) {
+            const fDate = fuelEntry.date ? new Date(fuelEntry.date) : null;
+            if (fDate && !isNaN(fDate.getTime())) {
+                const winMin = new Date(fDate.getTime() - 2 * 86400000);
+                const winMax = new Date(fDate.getTime() + 2 * 86400000);
+                linkedBooking = await Booking.findOne({
+                    company: fuelEntry.company,
+                    client: clientDoc._id,
+                    bookingStatus: { $ne: 'Cancelled' },
+                    travelStartDate: { $lte: winMax },
+                    $or: [{ travelEndDate: { $gte: winMin } }, { travelEndDate: null }]
+                }).sort({ travelStartDate: -1 });
+            }
+            if (!linkedBooking) {
+                linkedBooking = await Booking.findOne({
+                    company: fuelEntry.company,
+                    client: clientDoc._id,
+                    bookingStatus: { $ne: 'Cancelled' }
+                }).sort({ travelStartDate: -1 });
+            }
+        }
+        if (linkedBooking && !bkgIdStr) {
+            bkgIdStr = linkedBooking.clientCode || linkedBooking.bookingId || '';
         }
 
         // Found clientDoc! Now create or update LedgerEntry
@@ -4174,39 +4240,22 @@ const syncFuelToClientLedger = async (fuelEntry) => {
             await clientDoc.save();
         }
 
-        // Update fuel doc with client reference and flag
-        await Fuel.findByIdAndUpdate(fuelEntry._id, {
+        // Update fuel doc with client, booking and flag
+        const fuelLinkUpdates = {
             client: clientDoc._id,
             isDeductedFromLedger: true
-        });
+        };
+        if (linkedBooking?._id) {
+            fuelLinkUpdates.booking = linkedBooking._id;
+            fuelEntry.booking = linkedBooking._id;
+        }
+        await Fuel.findByIdAndUpdate(fuelEntry._id, fuelLinkUpdates);
         fuelEntry.client = clientDoc._id;
         fuelEntry.isDeductedFromLedger = true;
 
         // Also update linked Booking so booking.guestFuelAmount and booking.balanceDue are properly adjusted
         try {
-            let linkedBooking = null;
-            if (fuelEntry.booking && mongoose.Types.ObjectId.isValid(fuelEntry.booking)) {
-                linkedBooking = await Booking.findById(fuelEntry.booking);
-            } else if (fuelEntry.drsDuty) {
-                const d = await DRSDuty.findById(fuelEntry.drsDuty);
-                if (d && d.bookingRef) {
-                    linkedBooking = await Booking.findById(d.bookingRef);
-                } else if (d && d.bookingId) {
-                    linkedBooking = await Booking.findOne({ company: fuelEntry.company, $or: [{ bookingId: d.bookingId }, { clientCode: d.bookingId }] });
-                }
-            }
-            if (!linkedBooking && bkgIdStr) {
-                linkedBooking = await Booking.findOne({ company: fuelEntry.company, $or: [{ bookingId: bkgIdStr }, { clientCode: bkgIdStr }] });
-            }
-            if (!linkedBooking && clientDoc) {
-                linkedBooking = await Booking.findOne({ company: fuelEntry.company, client: clientDoc._id, bookingStatus: { $ne: 'Cancelled' } }).sort({ travelStartDate: -1 });
-            }
-
             if (linkedBooking) {
-                if (!fuelEntry.booking) {
-                    await Fuel.findByIdAndUpdate(fuelEntry._id, { booking: linkedBooking._id });
-                    fuelEntry.booking = linkedBooking._id;
-                }
 
                 const bkgStart = linkedBooking.travelStartDate ? new Date(linkedBooking.travelStartDate) : null;
                 const bkgEnd = linkedBooking.travelEndDate ? new Date(linkedBooking.travelEndDate) : bkgStart;
@@ -4263,14 +4312,16 @@ const removeFuelFromClientLedger = async (fuelEntry) => {
 
                 // Revert linked booking balance
                 try {
-                    const bkg = await Booking.findOne({
-                        company: fuelEntry.company,
-                        $or: [
-                            { _id: fuelEntry.booking },
-                            { client: clientDoc._id }
-                        ],
-                        bookingStatus: { $ne: 'Cancelled' }
-                    }).sort({ travelStartDate: -1 });
+                    let bkg = (fuelEntry.booking && mongoose.Types.ObjectId.isValid(fuelEntry.booking))
+                        ? await Booking.findById(fuelEntry.booking)
+                        : null;
+                    if (!bkg) {
+                        bkg = await Booking.findOne({
+                            company: fuelEntry.company,
+                            client: clientDoc._id,
+                            bookingStatus: { $ne: 'Cancelled' }
+                        }).sort({ travelStartDate: -1 });
+                    }
 
                     if (bkg) {
                         const FuelModel = require('../models/Fuel');
@@ -4996,6 +5047,7 @@ const approveRejectExpense = asyncHandler(async (req, res) => {
                 if (finalPaymentBy) existingFuel.paymentBy = finalPaymentBy;
                 await existingFuel.save();
                 fuelEntry = existingFuel;
+                await syncFuelToClientLedger(fuelEntry);
             } else {
                 // 1. Add to Fuel Collection
                 fuelEntry = await Fuel.create({
