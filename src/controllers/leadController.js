@@ -521,6 +521,8 @@ const updateLead = asyncHandler(async (req, res) => {
         throw new Error('Lead not found');
     }
 
+    const isAlreadyConfirmed = lead.status === 'Confirmed' || lead.status === 'Converted' || Boolean(lead.bookingRef || lead.bookingId);
+
     // Clean empty strings for ObjectId fields to prevent CastError
     ['travelAgent', 'salesUser', 'bookingRef'].forEach(field => {
         if (field in req.body) {
@@ -530,10 +532,20 @@ const updateLead = asyncHandler(async (req, res) => {
         }
     });
 
+    // Preserve bookingRef / bookingId on already-confirmed leads so editing never severs booking linkage
+    if (isAlreadyConfirmed) {
+        if (!req.body.bookingRef && lead.bookingRef) {
+            req.body.bookingRef = lead.bookingRef;
+        }
+        if (!req.body.bookingId && lead.bookingId) {
+            req.body.bookingId = lead.bookingId;
+        }
+    }
+
     if (req.body.itinerary) {
         req.body.itinerary = req.body.itinerary.map((day, idx) => ({
             ...day,
-            dayNo: day.dayNo || (idx + 1),
+            dayNo: Number(day.dayNo) || (idx + 1),
             rate: Number(day.rate) || 0,
             amount: Number(day.amount) || ((Number(day.rate) || 0) * (Number(day.vehicleCount || day.quantity) || 1)),
             vehicleCount: Number(day.vehicleCount || day.quantity) || 1,
@@ -558,9 +570,10 @@ const updateLead = asyncHandler(async (req, res) => {
         if (!lead.bookingId && !lead.bookingRef) {
             req.body.status = 'New';
         }
+    } else if (isAlreadyConfirmed && lead.status === 'Confirmed') {
+        req.body.status = 'Confirmed';
     }
 
-    const isAlreadyConfirmed = lead.status === 'Confirmed' || lead.status === 'Converted' || Boolean(lead.bookingRef || lead.bookingId);
     const updatedLead = await Lead.findByIdAndUpdate(
         req.params.id,
         req.body,
@@ -568,8 +581,19 @@ const updateLead = asyncHandler(async (req, res) => {
     );
 
     // If this lead is already converted to a Booking, sync revised package rates/details to the Booking
+    // while strictly preserving all assigned Drivers, Vehicles, and Live DRS duties.
     if (isAlreadyConfirmed && updatedLead) {
         try {
+            const DRSDuty = require('../models/DRSDuty');
+            const toISTDateStr = (val) => {
+                if (!val) return '';
+                if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val.trim())) return val.trim();
+                const dt = new Date(val);
+                if (isNaN(dt.getTime())) return (typeof val === 'string' && val.includes('T')) ? val.slice(0, 10) : '';
+                const ist = new Date(dt.getTime() + (5.5 * 60 * 60 * 1000));
+                return ist.toISOString().slice(0, 10);
+            };
+
             const bkgMatch = {
                 $or: [
                     ...(updatedLead.bookingRef ? [{ _id: updatedLead.bookingRef }] : []),
@@ -587,6 +611,7 @@ const updateLead = asyncHandler(async (req, res) => {
                 }
                 if (req.body.totalAmount !== undefined && Number(req.body.totalAmount) > 0) {
                     linkedBkg.totalAmount = Number(req.body.totalAmount);
+                    linkedBkg.packagePrice = Number(req.body.totalAmount);
                     const fuelDed = linkedBkg.guestFuelFilled ? (Number(linkedBkg.guestFuelAmount) || 0) : 0;
                     linkedBkg.balanceDue = Math.max(0, linkedBkg.totalAmount - (Number(linkedBkg.advancePaid) || 0) - fuelDed);
                     linkedBkg.paymentStatus = linkedBkg.balanceDue <= 0 ? 'Full Received' : (((Number(linkedBkg.advancePaid) || 0) + fuelDed) > 0 ? 'Partial' : 'Pending');
@@ -595,25 +620,139 @@ const updateLead = asyncHandler(async (req, res) => {
                 if (req.body.mobileNumber) linkedBkg.mobileNumber = req.body.mobileNumber;
                 if (req.body.travelStartDate) linkedBkg.travelStartDate = req.body.travelStartDate;
                 if (req.body.travelEndDate) linkedBkg.travelEndDate = req.body.travelEndDate;
+                if (req.body.excludedDates !== undefined) {
+                    linkedBkg.excludedDates = Array.isArray(req.body.excludedDates) ? req.body.excludedDates : [];
+                }
+                if (req.body.isBreakTour !== undefined) {
+                    linkedBkg.isBreakTour = Boolean(req.body.isBreakTour);
+                }
+                if (req.body.activeDaysCount !== undefined) {
+                    linkedBkg.activeDaysCount = Number(req.body.activeDaysCount) || 0;
+                }
                 if (req.body.carType) linkedBkg.vehicleType = req.body.carType;
+                if (req.body.numberOfCars !== undefined) {
+                    linkedBkg.numberOfCars = Math.max(Number(linkedBkg.numberOfCars) || 1, Number(req.body.numberOfCars) || 1);
+                }
                 if (req.body.vehicleMatrix) linkedBkg.vehicleMatrix = req.body.vehicleMatrix;
+
+                // Fetch all existing DRS duties so we NEVER lose driver/vehicle assignments on lead edit/extension
+                const drsMatchOr = [];
+                if (Array.isArray(linkedBkg.drsDuties) && linkedBkg.drsDuties.length > 0) {
+                    drsMatchOr.push({ _id: { $in: linkedBkg.drsDuties } });
+                }
+                if (linkedBkg._id) drsMatchOr.push({ bookingRef: linkedBkg._id });
+                if (linkedBkg.bookingId) drsMatchOr.push({ bookingId: linkedBkg.bookingId });
+                const existingDuties = drsMatchOr.length > 0 ? await DRSDuty.find({ $or: drsMatchOr }) : [];
+
                 if (Array.isArray(req.body.itinerary) && req.body.itinerary.length > 0) {
                     const existingItin = Array.isArray(linkedBkg.itinerary) ? linkedBkg.itinerary : [];
+                    const newDateSet = new Set(req.body.itinerary.map(item => toISTDateStr(item.date)).filter(Boolean));
+
                     linkedBkg.itinerary = req.body.itinerary.map((d, idx) => {
-                        const prev = existingItin.find(e => Number(e.day) === Number(d.day)) || existingItin[idx] || {};
+                        const dDateStr = toISTDateStr(d.date);
+                        const dDayNo = Number(d.dayNo || d.day) || (idx + 1);
+
+                        const prev = existingItin.find(e => dDateStr && toISTDateStr(e.date) === dDateStr)
+                            || existingItin.find(e => {
+                                const eDateStr = toISTDateStr(e.date);
+                                return (!eDateStr || !newDateSet.has(eDateStr)) && Number(e.dayNo || e.day) === dDayNo;
+                            })
+                            || existingItin[idx]
+                            || {};
                         const prevObj = prev.toObject ? prev.toObject() : prev;
+
+                        const matchedDrs = existingDuties.find(dr => dDateStr && toISTDateStr(dr.date) === dDateStr)
+                            || existingDuties.find(dr => {
+                                const drDateStr = toISTDateStr(dr.date);
+                                return (!drDateStr || !newDateSet.has(drDateStr)) && Number(dr.dayNo) === dDayNo;
+                            })
+                            || null;
+
+                        const resolvedDriverObj = d.driver || prevObj.driver || matchedDrs?.driver || null;
+                        const resolvedDriverName = d.driverName || prevObj.driverName || matchedDrs?.customDriverName || '';
+                        const resolvedDriverId = d.driverId
+                            || prevObj.driverId
+                            || (matchedDrs?.driver ? String(matchedDrs.driver) : (resolvedDriverName ? 'custom' : ''));
+                        const resolvedDriverPhone = d.driverPhone || prevObj.driverPhone || matchedDrs?.driverMobile || '';
+
+                        const resolvedIsOutside = Boolean(
+                            d.isOutsideCar || prevObj.isOutsideCar || matchedDrs?.isOutsideCar
+                        );
+                        const resolvedVehicleObj = resolvedIsOutside
+                            ? null
+                            : (d.vehicle || prevObj.vehicle || matchedDrs?.vehicle || null);
+                        const resolvedVehicleNumber = d.vehicleNumber || prevObj.vehicleNumber || matchedDrs?.customCarNumber || '';
+                        const resolvedVehicleId = d.vehicleId
+                            || prevObj.vehicleId
+                            || (resolvedVehicleObj ? String(resolvedVehicleObj) : (resolvedIsOutside ? 'custom' : ''));
+
+                        const preservedAmount = Number(d.amount) > 0
+                            ? Number(d.amount)
+                            : (Number(matchedDrs?.revenue) || Number(prevObj.amount) || 0);
+                        const preservedRate = Number(d.rate) > 0
+                            ? Number(d.rate)
+                            : (Number(prevObj.rate) || Number(matchedDrs?.revenue) || 0);
+
                         return {
                             ...prevObj,
                             ...d,
-                            driverId: d.driverId || prevObj.driverId || null,
-                            driverName: d.driverName || prevObj.driverName || '',
-                            driverPhone: d.driverPhone || prevObj.driverPhone || '',
-                            vehicleId: d.vehicleId || prevObj.vehicleId || null,
-                            vehicleNumber: d.vehicleNumber || prevObj.vehicleNumber || ''
+                            dayNo: dDayNo,
+                            rate: preservedRate,
+                            amount: preservedAmount,
+                            time: d.time || prevObj.time || matchedDrs?.pickupTime || '09:00 AM',
+                            pickupPoint: d.pickupPoint || prevObj.pickupPoint || matchedDrs?.pickupPoint || '',
+                            stayType: d.stayType || prevObj.stayType || matchedDrs?.stayType || '',
+                            driver: resolvedDriverObj,
+                            driverId: resolvedDriverId,
+                            driverName: resolvedDriverName,
+                            driverPhone: resolvedDriverPhone,
+                            vehicle: resolvedVehicleObj,
+                            vehicleId: resolvedVehicleId,
+                            vehicleNumber: resolvedVehicleNumber,
+                            outsideVehicleRef: d.outsideVehicleRef || prevObj.outsideVehicleRef || null,
+                            isOutsideCar: resolvedIsOutside,
+                            ownerName: d.ownerName || prevObj.ownerName || matchedDrs?.vendorName || '',
+                            vendorName: d.vendorName || prevObj.vendorName || matchedDrs?.vendorName || '',
+                            buyAmount: Number(d.buyAmount) > 0
+                                ? Number(d.buyAmount)
+                                : (Number(prevObj.buyAmount) > 0 ? Number(prevObj.buyAmount) : (Number(matchedDrs?.vendorPayout) || 0))
                         };
                     });
+                    linkedBkg.markModified('itinerary');
                 }
+
+                // Retain all linked DRSDuty IDs on booking & keep guest contact details in sync
+                if (existingDuties.length > 0) {
+                    const existingDutyIds = existingDuties.map(d => d._id);
+                    if (!Array.isArray(linkedBkg.drsDuties) || linkedBkg.drsDuties.length < existingDutyIds.length) {
+                        linkedBkg.drsDuties = existingDutyIds;
+                    }
+                    const drsContactUpdate = {};
+                    if (req.body.clientName) drsContactUpdate.clientName = req.body.clientName;
+                    if (req.body.mobileNumber) drsContactUpdate.mobileNumber = req.body.mobileNumber;
+                    if (Object.keys(drsContactUpdate).length > 0) {
+                        await DRSDuty.updateMany(
+                            { _id: { $in: existingDutyIds } },
+                            { $set: drsContactUpdate }
+                        );
+                    }
+                }
+
                 await linkedBkg.save({ validateBeforeSave: false });
+
+                // Auto-heal lead.bookingRef / lead.bookingId if previously cleared
+                if (!updatedLead.bookingRef || !updatedLead.bookingId) {
+                    await Lead.findByIdAndUpdate(
+                        updatedLead._id,
+                        {
+                            $set: {
+                                bookingRef: linkedBkg._id,
+                                bookingId: updatedLead.bookingId || linkedBkg.bookingId
+                            }
+                        },
+                        { timestamps: false }
+                    );
+                }
             }
         } catch (syncBkgErr) {
             console.error('Error syncing lead rate revision to booking:', syncBkgErr);

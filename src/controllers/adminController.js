@@ -9670,12 +9670,26 @@ const getUnassignedDuties = asyncHandler(async (req, res) => {
                 ? Math.max(1, Math.round((endD - startD) / 86400000) + 1)
                 : 1;
             const numCars = Math.max(1, Number(bkg.numberOfCars) || 1);
-            const itinExpectedDuties = (Array.isArray(bkg.itinerary) && bkg.itinerary.length > 0)
-                ? bkg.itinerary.reduce((sum, it) => sum + Math.max(1, Number(it.quantity || it.vehicleCount) || 1), 0)
+            const toISTStr = (val) => {
+                if (!val) return '';
+                if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val.trim())) return val.trim();
+                const dt = new Date(val);
+                if (isNaN(dt.getTime())) return '';
+                return new Date(dt.getTime() + (5.5 * 60 * 60 * 1000)).toISOString().slice(0, 10);
+            };
+            const excludedSet = new Set(
+                (Array.isArray(bkg.excludedDates) ? bkg.excludedDates : []).map(toISTStr).filter(Boolean)
+            );
+            const drsArr = (Array.isArray(bkg.drsDuties) ? bkg.drsDuties : []).filter(
+                d => d && (!d.date || !excludedSet.has(toISTStr(d.date)))
+            );
+            const activeItinArr = (Array.isArray(bkg.itinerary) ? bkg.itinerary : []).filter(
+                it => it && (!it.date || !excludedSet.has(toISTStr(it.date)))
+            );
+            const itinExpectedDuties = activeItinArr.length > 0
+                ? activeItinArr.reduce((sum, it) => sum + Math.max(1, Number(it.quantity || it.vehicleCount) || 1), 0)
                 : (totalDays * numCars);
             const totalExpectedDuties = Math.max(drsArr.length, itinExpectedDuties);
-
-            const drsArr = Array.isArray(bkg.drsDuties) ? bkg.drsDuties : [];
             let pendingDutiesCount = 0;
             let carMissingCount = 0;
             let driverMissingCount = 0;

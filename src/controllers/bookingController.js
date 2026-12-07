@@ -1074,6 +1074,19 @@ const assignBookingDrivers = asyncHandler(async (req, res) => {
             };
         });
 
+        const agreedBookingTotal = Math.round(Number(booking.totalAmount || booking.packagePrice) || 0);
+        const assignedSum = Math.round(normalizedItinerary.reduce((sum, d) => sum + (Number(d.amount) || 0), 0));
+        if (agreedBookingTotal > 0 && normalizedItinerary.length > 0) {
+            if (assignedSum > agreedBookingTotal) {
+                res.status(400);
+                throw new Error(`Assigned duty total (₹${assignedSum.toLocaleString('en-IN')}) cannot exceed agreed booking total (₹${agreedBookingTotal.toLocaleString('en-IN')}).`);
+            }
+            if (req.body.enforceBookingTotal && assignedSum !== agreedBookingTotal) {
+                res.status(400);
+                throw new Error(`Assigned duty total (₹${assignedSum.toLocaleString('en-IN')}) must match agreed booking total (₹${agreedBookingTotal.toLocaleString('en-IN')}).`);
+            }
+        }
+
         // PRESERVE booking.itinerary quotation: DO NOT overwrite with multi-car DRS duties list.
         // Overwriting duplicates quotation days and corrupts agreed pricing.
         // Instead, deduplicate any duplicate rows from past multi-car assignment bug and attach driver/vehicle:
