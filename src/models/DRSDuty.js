@@ -172,6 +172,40 @@ const drsDutySchema = new mongoose.Schema({
         type: String,
         enum: ['Local', 'Same Day Return', 'Night Hold'],
         default: 'Local'
+    },
+    dutySlip: {
+        slipNumber: { type: String, default: '' },
+        status: {
+            type: String,
+            enum: ['Pending', 'Opened', 'Closed'],
+            default: 'Pending'
+        },
+        openingKm: { type: Number, default: null },
+        openingKmPhoto: { type: String, default: '' },
+        openedAt: { type: Date, default: null },
+        openLocation: {
+            latitude: { type: Number, default: 0 },
+            longitude: { type: Number, default: 0 },
+            address: { type: String, default: '' }
+        },
+        closingKm: { type: Number, default: null },
+        closingKmPhoto: { type: String, default: '' },
+        closedAt: { type: Date, default: null },
+        closeLocation: {
+            latitude: { type: Number, default: 0 },
+            longitude: { type: Number, default: 0 },
+            address: { type: String, default: '' }
+        },
+        totalKm: { type: Number, default: 0 },
+        durationMinutes: { type: Number, default: 0 },
+        guestSignatureUrl: { type: String, default: '' },
+        signedByName: { type: String, default: '' },
+        guestRating: { type: Number, default: 0 },
+        tollAmount: { type: Number, default: 0 },
+        parkingAmount: { type: Number, default: 0 },
+        otherCharges: { type: Number, default: 0 },
+        cashCollected: { type: Number, default: 0 },
+        driverRemarks: { type: String, default: '' }
     }
 }, {
     timestamps: true

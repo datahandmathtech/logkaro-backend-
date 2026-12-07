@@ -34,7 +34,17 @@ const fetchDriverAssignedDuties = async (driverId, companyId, queryOptions = {})
 
         const startOfToday = nowIST.startOf('day').toJSDate();
 
-        if (queryOptions.month && /^\d{4}-\d{2}$/.test(queryOptions.month)) {
+        if (queryOptions.mode === 'duty-slips') {
+            if (queryOptions.month && /^\d{4}-\d{2}$/.test(queryOptions.month)) {
+                const [yr, mo] = queryOptions.month.split('-').map(Number);
+                const startMonth = DateTime.fromObject({ year: yr, month: mo, day: 1 }, { zone: 'Asia/Kolkata' }).startOf('day').toJSDate();
+                const endMonth = DateTime.fromObject({ year: yr, month: mo, day: 1 }, { zone: 'Asia/Kolkata' }).endOf('month').toJSDate();
+                dateQuery = { $gte: startMonth, $lte: endMonth };
+            } else {
+                const startRecent = nowIST.minus({ days: 7 }).startOf('day').toJSDate();
+                dateQuery = { $gte: startRecent };
+            }
+        } else if (queryOptions.month && /^\d{4}-\d{2}$/.test(queryOptions.month)) {
             const [yr, mo] = queryOptions.month.split('-').map(Number);
             const isCurrentMonth = (yr === nowIST.year && mo === nowIST.month);
             const isPastMonth = (yr < nowIST.year || (yr === nowIST.year && mo < nowIST.month));
@@ -62,7 +72,7 @@ const fetchDriverAssignedDuties = async (driverId, companyId, queryOptions = {})
             dateQuery = { $gte: startOfToday };
         }
 
-        const driverDoc = await User.findById(driverId).select('name');
+        const driverDoc = await User.findById(driverId).select('name assignedVehicle');
         const driverName = driverDoc?.name?.trim();
 
         const orConditions = [{ driver: driverId }];
@@ -70,13 +80,24 @@ const fetchDriverAssignedDuties = async (driverId, companyId, queryOptions = {})
             orConditions.push({ customDriverName: new RegExp(`^${driverName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') });
         }
 
+        const dateOrOpenFilter = {
+            $or: [
+                { date: dateQuery },
+                { 'dutySlip.status': 'Opened' }
+            ]
+        };
+
         const duties = await DRSDuty.find({
-            $or: orConditions,
-            date: dateQuery
+            company: companyId,
+            status: { $nin: ['Cancelled', 'No-show'] },
+            $and: [
+                { $or: orConditions },
+                dateOrOpenFilter
+            ]
         })
         .populate('vehicle', 'carNumber model carType type brand')
         .populate('bookingRef', 'bookingId clientCode clientName mobileNumber travelStartDate travelEndDate pickupLocation dropLocation specialRemarks notes itinerary')
-        .sort({ date: 1, time: 1 });
+        .sort({ date: queryOptions.mode === 'duty-slips' ? -1 : 1, time: 1 });
 
         return duties.map(d => {
             const dutyIST = d.date ? DateTime.fromJSDate(d.date).setZone('Asia/Kolkata') : null;
@@ -142,8 +163,32 @@ const fetchDriverAssignedDuties = async (driverId, companyId, queryOptions = {})
                 bookingId: d.bookingId || d.bookingRef?.clientCode || d.bookingRef?.bookingId || '',
                 bookingRefId: d.bookingRef?._id || null,
                 status: d.status || 'Assigned',
+                stayType: d.stayType || 'Local',
+                km: d.km || '',
                 isToday,
-                guestRemarks: d.guestRemarks || d.bookingRef?.specialRemarks || d.bookingRef?.notes || ''
+                guestRemarks: d.guestRemarks || d.bookingRef?.specialRemarks || d.bookingRef?.notes || '',
+                dutySlip: {
+                    slipNumber: d.dutySlip?.slipNumber || '',
+                    status: d.dutySlip?.status || 'Pending',
+                    openingKm: d.dutySlip?.openingKm ?? null,
+                    openingKmPhoto: d.dutySlip?.openingKmPhoto || '',
+                    openedAt: d.dutySlip?.openedAt || null,
+                    openLocation: d.dutySlip?.openLocation || null,
+                    closingKm: d.dutySlip?.closingKm ?? null,
+                    closingKmPhoto: d.dutySlip?.closingKmPhoto || '',
+                    closedAt: d.dutySlip?.closedAt || null,
+                    closeLocation: d.dutySlip?.closeLocation || null,
+                    totalKm: d.dutySlip?.totalKm || 0,
+                    durationMinutes: d.dutySlip?.durationMinutes || 0,
+                    guestSignatureUrl: d.dutySlip?.guestSignatureUrl || '',
+                    signedByName: d.dutySlip?.signedByName || '',
+                    guestRating: d.dutySlip?.guestRating || 0,
+                    tollAmount: d.dutySlip?.tollAmount || 0,
+                    parkingAmount: d.dutySlip?.parkingAmount || 0,
+                    otherCharges: d.dutySlip?.otherCharges || 0,
+                    cashCollected: d.dutySlip?.cashCollected || 0,
+                    driverRemarks: d.dutySlip?.driverRemarks || ''
+                }
             };
         });
     } catch (err) {
@@ -1148,6 +1193,238 @@ const getDriverUpcomingRides = async (req, res) => {
     }
 };
 
+// Helper: verify that a DRSDuty belongs to the logged-in driver and company
+const verifyDriverOwnsDuty = (duty, reqUser, driverDoc) => {
+    const companyId = reqUser.company?._id || reqUser.company;
+    if (!duty || String(duty.company) !== String(companyId)) return false;
+    if (duty.driver && String(duty.driver) === String(reqUser._id)) return true;
+    const dName = (driverDoc?.name || reqUser.name || '').trim().toLowerCase();
+    if (dName && duty.customDriverName && duty.customDriverName.trim().toLowerCase() === dName) return true;
+    return false;
+};
+
+// @desc    Get driver duty slips (active, upcoming, and closed for selected month)
+// @route   GET /api/driver/duty-slips
+// @access  Private/Driver
+const getDriverDutySlips = async (req, res) => {
+    try {
+        const driver = await User.findById(req.user._id);
+        const companyId = driver.company?._id || driver.company;
+        const slips = await fetchDriverAssignedDuties(req.user._id, companyId, {
+            ...req.query,
+            mode: 'duty-slips'
+        });
+        res.json({
+            success: true,
+            count: slips.length,
+            dutySlips: slips
+        });
+    } catch (err) {
+        console.error('getDriverDutySlips error:', err);
+        res.status(500).json({ message: 'Failed to fetch duty slips', error: err.message });
+    }
+};
+
+// @desc    Open a ride duty slip (Opening KM + KM Meter Photo + GPS & Timestamp)
+// @route   POST /api/driver/duty-slip/:dutyId/open
+// @access  Private/Driver
+const openDutySlip = async (req, res) => {
+    try {
+        const { dutyId } = req.params;
+        const { openingKm, latitude, longitude, address, driverRemarks } = req.body;
+
+        const driver = await User.findById(req.user._id);
+        const duty = await DRSDuty.findById(dutyId);
+        if (!duty) {
+            return res.status(404).json({ message: 'Assigned duty not found' });
+        }
+        if (!verifyDriverOwnsDuty(duty, req.user, driver)) {
+            return res.status(403).json({ message: 'You are not authorized for this duty slip' });
+        }
+        if (duty.dutySlip?.status === 'Closed') {
+            return res.status(400).json({ message: 'This duty slip is already closed and signed by guest.' });
+        }
+
+        const kmPhotoUrl = req.files?.['kmPhoto']?.[0]?.path || '';
+        const parsedKm = Number(openingKm);
+        if (openingKm === undefined || openingKm === '' || Number.isNaN(parsedKm) || parsedKm < 0) {
+            return res.status(400).json({ message: 'Valid Opening KM reading is required' });
+        }
+        if (!kmPhotoUrl) {
+            return res.status(400).json({ message: 'Opening KM odometer photo is mandatory to open ride' });
+        }
+
+        const dutyDateIST = duty.date
+            ? DateTime.fromJSDate(new Date(duty.date)).setZone('Asia/Kolkata').toFormat('ddLL')
+            : getTodayIST().replace(/-/g, '').slice(4);
+        const generatedSlipNo = duty.dutySlip?.slipNumber || `DS-${dutyDateIST}-${String(duty._id).slice(-4).toUpperCase()}`;
+
+        duty.dutySlip = {
+            ...(duty.dutySlip?.toObject ? duty.dutySlip.toObject() : (duty.dutySlip || {})),
+            slipNumber: generatedSlipNo,
+            status: 'Opened',
+            openingKm: parsedKm,
+            openingKmPhoto: kmPhotoUrl,
+            openedAt: new Date(),
+            openLocation: {
+                latitude: Number(latitude) || 0,
+                longitude: Number(longitude) || 0,
+                address: address || ''
+            },
+            driverRemarks: driverRemarks !== undefined ? String(driverRemarks) : (duty.dutySlip?.driverRemarks || '')
+        };
+
+        if (duty.status !== 'Completed') {
+            duty.status = 'Ongoing';
+        }
+        duty.km = `${parsedKm} KM (Open)`;
+        await duty.save();
+
+        // Keep Vehicle lastOdometer synced when higher
+        if (duty.vehicle && parsedKm > 0) {
+            const veh = await Vehicle.findById(duty.vehicle);
+            if (veh && parsedKm > (veh.lastOdometer || 0)) {
+                veh.lastOdometer = parsedKm;
+                await veh.save();
+            }
+        }
+
+        DASHBOARD_CACHE.clear();
+        res.json({
+            success: true,
+            message: 'Ride opened cleanly with Opening KM & photo',
+            dutySlip: duty.dutySlip,
+            dutyId: duty._id
+        });
+    } catch (err) {
+        console.error('openDutySlip error:', err);
+        res.status(500).json({ message: 'Failed to open duty slip', error: err.message });
+    }
+};
+
+// @desc    Close a ride duty slip (Closing KM + KM Photo + Guest Digital Signature + Extras)
+// @route   POST /api/driver/duty-slip/:dutyId/close
+// @access  Private/Driver
+const closeDutySlip = async (req, res) => {
+    try {
+        const { dutyId } = req.params;
+        const {
+            closingKm, openingKm, signedByName, guestRating,
+            tollAmount, parkingAmount, otherCharges, cashCollected,
+            driverRemarks, latitude, longitude, address
+        } = req.body;
+
+        const driver = await User.findById(req.user._id);
+        const duty = await DRSDuty.findById(dutyId);
+        if (!duty) {
+            return res.status(404).json({ message: 'Assigned duty not found' });
+        }
+        if (!verifyDriverOwnsDuty(duty, req.user, driver)) {
+            return res.status(403).json({ message: 'You are not authorized for this duty slip' });
+        }
+        if (duty.dutySlip?.status === 'Closed') {
+            return res.status(400).json({ message: 'This duty slip is already closed and signed.' });
+        }
+
+        const existingOpenKm = duty.dutySlip?.openingKm;
+        const effectiveOpenKm = (existingOpenKm !== null && existingOpenKm !== undefined)
+            ? Number(existingOpenKm)
+            : (openingKm !== undefined && openingKm !== '' ? Number(openingKm) : null);
+
+        if (duty.dutySlip?.status !== 'Opened' && effectiveOpenKm === null) {
+            return res.status(400).json({ message: 'Please open the ride first with Opening KM photo before closing.' });
+        }
+
+        const parsedCloseKm = Number(closingKm);
+        if (closingKm === undefined || closingKm === '' || Number.isNaN(parsedCloseKm) || parsedCloseKm < 0) {
+            return res.status(400).json({ message: 'Valid Closing KM reading is required' });
+        }
+        if (effectiveOpenKm !== null && parsedCloseKm < effectiveOpenKm) {
+            return res.status(400).json({
+                message: `Closing KM (${parsedCloseKm}) cannot be less than Opening KM (${effectiveOpenKm})`
+            });
+        }
+
+        const kmPhotoUrl = req.files?.['kmPhoto']?.[0]?.path || '';
+        const guestSignatureUrl = req.files?.['guestSignature']?.[0]?.path || '';
+
+        if (!kmPhotoUrl) {
+            return res.status(400).json({ message: 'Closing KM odometer photo is mandatory to close ride' });
+        }
+        if (!guestSignatureUrl) {
+            return res.status(400).json({ message: 'Guest digital signature is mandatory to close duty slip' });
+        }
+
+        const closedAt = new Date();
+        const openedAt = duty.dutySlip?.openedAt ? new Date(duty.dutySlip.openedAt) : closedAt;
+        const durationMinutes = Math.max(1, Math.round((closedAt.getTime() - openedAt.getTime()) / 60000));
+        const totalKm = effectiveOpenKm !== null ? Math.max(0, parsedCloseKm - effectiveOpenKm) : 0;
+
+        const dutyDateIST = duty.date
+            ? DateTime.fromJSDate(new Date(duty.date)).setZone('Asia/Kolkata').toFormat('ddLL')
+            : getTodayIST().replace(/-/g, '').slice(4);
+        const slipNumber = duty.dutySlip?.slipNumber || `DS-${dutyDateIST}-${String(duty._id).slice(-4).toUpperCase()}`;
+
+        duty.dutySlip = {
+            ...(duty.dutySlip?.toObject ? duty.dutySlip.toObject() : (duty.dutySlip || {})),
+            slipNumber,
+            status: 'Closed',
+            openingKm: effectiveOpenKm,
+            openedAt,
+            closingKm: parsedCloseKm,
+            closingKmPhoto: kmPhotoUrl,
+            closedAt,
+            closeLocation: {
+                latitude: Number(latitude) || 0,
+                longitude: Number(longitude) || 0,
+                address: address || ''
+            },
+            totalKm,
+            durationMinutes,
+            guestSignatureUrl,
+            signedByName: (signedByName || duty.clientName || 'Guest').trim(),
+            guestRating: Math.min(5, Math.max(0, Number(guestRating) || 0)),
+            tollAmount: Math.max(0, Number(tollAmount) || 0),
+            parkingAmount: Math.max(0, Number(parkingAmount) || 0),
+            otherCharges: Math.max(0, Number(otherCharges) || 0),
+            cashCollected: Math.max(0, Number(cashCollected) || 0),
+            driverRemarks: driverRemarks !== undefined ? String(driverRemarks) : (duty.dutySlip?.driverRemarks || '')
+        };
+
+        duty.status = 'Completed';
+        duty.km = effectiveOpenKm !== null
+            ? `${totalKm} KM (${effectiveOpenKm} → ${parsedCloseKm})`
+            : `${parsedCloseKm} KM`;
+        if (driverRemarks) {
+            duty.driverNotes = String(driverRemarks);
+        }
+        await duty.save();
+
+        // Sync Vehicle odometer
+        if (duty.vehicle && parsedCloseKm > 0) {
+            const veh = await Vehicle.findById(duty.vehicle);
+            if (veh && parsedCloseKm > (veh.lastOdometer || 0)) {
+                veh.lastOdometer = parsedCloseKm;
+                await veh.save();
+            }
+        }
+
+        DASHBOARD_CACHE.clear();
+        res.json({
+            success: true,
+            message: 'Duty slip closed cleanly with Guest Digital Signature!',
+            dutySlip: duty.dutySlip,
+            dutyId: duty._id
+        });
+    } catch (err) {
+        console.error('closeDutySlip error:', err);
+        res.status(500).json({ message: 'Failed to close duty slip', error: err.message });
+    }
+};
+
 module.exports.recordAirCheck = recordAirCheck;
 module.exports.getDriverUpcomingRides = getDriverUpcomingRides;
+module.exports.getDriverDutySlips = getDriverDutySlips;
+module.exports.openDutySlip = openDutySlip;
+module.exports.closeDutySlip = closeDutySlip;
 
