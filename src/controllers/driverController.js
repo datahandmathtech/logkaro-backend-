@@ -179,6 +179,12 @@ const fetchDriverAssignedDuties = async (driverId, companyId, queryOptions = {})
                     closedAt: d.dutySlip?.closedAt || null,
                     closeLocation: d.dutySlip?.closeLocation || null,
                     totalKm: d.dutySlip?.totalKm || 0,
+                    extraPickupKm: d.dutySlip?.extraPickupKm || 0,
+                    extraReturnKm: d.dutySlip?.extraReturnKm || 0,
+                    extraKm: d.dutySlip?.extraKm || 0,
+                    totalWithExtraKm: d.dutySlip?.totalWithExtraKm || d.dutySlip?.totalKm || 0,
+                    extraKmNote: d.dutySlip?.extraKmNote || '',
+                    extraKmUpdatedAt: d.dutySlip?.extraKmUpdatedAt || null,
                     durationMinutes: d.dutySlip?.durationMinutes || 0,
                     guestSignatureUrl: d.dutySlip?.guestSignatureUrl || '',
                     signedByName: d.dutySlip?.signedByName || '',
@@ -1365,6 +1371,9 @@ const closeDutySlip = async (req, res) => {
             : getTodayIST().replace(/-/g, '').slice(4);
         const slipNumber = duty.dutySlip?.slipNumber || `DS-${dutyDateIST}-${String(duty._id).slice(-4).toUpperCase()}`;
 
+        const existingExtraKm = Math.max(0, Number(duty.dutySlip?.extraKm) || 0);
+        const totalWithExtraKm = totalKm + existingExtraKm;
+
         duty.dutySlip = {
             ...(duty.dutySlip?.toObject ? duty.dutySlip.toObject() : (duty.dutySlip || {})),
             slipNumber,
@@ -1380,6 +1389,8 @@ const closeDutySlip = async (req, res) => {
                 address: address || ''
             },
             totalKm,
+            extraKm: existingExtraKm,
+            totalWithExtraKm,
             durationMinutes,
             guestSignatureUrl,
             signedByName: (signedByName || duty.clientName || 'Guest').trim(),

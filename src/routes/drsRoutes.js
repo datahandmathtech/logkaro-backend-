@@ -7,7 +7,8 @@ const {
     deleteDRSDuty,
     getDRSDutiesByVehicle,
     collectDRSPayment,
-    getDRSDutyPayments
+    getDRSDutyPayments,
+    updateDutySlipExtraKm
 } = require('../controllers/drsController');
 const {
     syncFromSheetWebhook,
@@ -35,6 +36,9 @@ router.route(['/:companyId', '/company/:companyId'])
 
 router.route('/:id/collect-payment')
     .post(adminOrExecutive, collectDRSPayment);
+
+router.route('/:id/duty-slip-extra-km')
+    .put(adminOrExecutive, updateDutySlipExtraKm);
 
 router.route('/:id')
     .put(adminOrExecutive, updateDRSDuty)

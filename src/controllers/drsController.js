@@ -1447,6 +1447,64 @@ const getDRSDutyPayments = asyncHandler(async (req, res) => {
     });
 });
 
+// @desc    Admin update of Office -> Pickup & Drop -> Office Extra KM on Duty Slip
+// @route   PUT /api/drs/:id/duty-slip-extra-km
+// @access  Private/AdminOrExecutive
+const updateDutySlipExtraKm = asyncHandler(async (req, res) => {
+    const { extraPickupKm, extraReturnKm, extraKm, extraKmNote } = req.body;
+    const duty = await DRSDuty.findById(req.params.id);
+
+    if (!duty) {
+        res.status(404);
+        throw new Error('DRS Duty not found');
+    }
+
+    if (req.tenantFilter?.company && String(duty.company) !== String(req.tenantFilter.company)) {
+        res.status(403);
+        throw new Error('Unauthorized company access');
+    }
+
+    const pKm = Math.max(0, Number(extraPickupKm) || 0);
+    const rKm = Math.max(0, Number(extraReturnKm) || 0);
+    const splitSum = pKm + rKm;
+    const finalExtraKm = splitSum > 0 ? splitSum : Math.max(0, Number(extraKm) || 0);
+
+    const existingSlip = duty.dutySlip?.toObject ? duty.dutySlip.toObject() : (duty.dutySlip || {});
+    const guestTripKm = Number(existingSlip.totalKm) || 0;
+    const totalWithExtraKm = guestTripKm + finalExtraKm;
+
+    duty.dutySlip = {
+        ...existingSlip,
+        extraPickupKm: pKm,
+        extraReturnKm: rKm,
+        extraKm: finalExtraKm,
+        totalWithExtraKm,
+        extraKmNote: String(extraKmNote || '').trim(),
+        extraKmUpdatedAt: new Date()
+    };
+
+    if (existingSlip.status === 'Closed') {
+        const openKmVal = existingSlip.openingKm;
+        const closeKmVal = existingSlip.closingKm;
+        if (finalExtraKm > 0) {
+            duty.km = `${totalWithExtraKm} KM (${guestTripKm} Trip + ${finalExtraKm} Office)`;
+        } else if (openKmVal !== null && openKmVal !== undefined && closeKmVal !== null && closeKmVal !== undefined) {
+            duty.km = `${guestTripKm} KM (${openKmVal} → ${closeKmVal})`;
+        } else {
+            duty.km = `${guestTripKm} KM`;
+        }
+    }
+
+    await duty.save();
+
+    res.json({
+        success: true,
+        message: 'Extra Office KM saved to Duty Slip',
+        dutyId: duty._id,
+        dutySlip: duty.dutySlip
+    });
+});
+
 module.exports = {
     getDRSDuties,
     createDRSDuty,
@@ -1454,5 +1512,6 @@ module.exports = {
     deleteDRSDuty,
     getDRSDutiesByVehicle,
     collectDRSPayment,
-    getDRSDutyPayments
+    getDRSDutyPayments,
+    updateDutySlipExtraKm
 };

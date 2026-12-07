@@ -197,6 +197,12 @@ const drsDutySchema = new mongoose.Schema({
             address: { type: String, default: '' }
         },
         totalKm: { type: Number, default: 0 },
+        extraPickupKm: { type: Number, default: 0 },
+        extraReturnKm: { type: Number, default: 0 },
+        extraKm: { type: Number, default: 0 },
+        totalWithExtraKm: { type: Number, default: 0 },
+        extraKmNote: { type: String, default: '' },
+        extraKmUpdatedAt: { type: Date, default: null },
         durationMinutes: { type: Number, default: 0 },
         guestSignatureUrl: { type: String, default: '' },
         signedByName: { type: String, default: '' },
