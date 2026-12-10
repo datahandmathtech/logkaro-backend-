@@ -79,9 +79,33 @@ const getDRSDuties = asyncHandler(async (req, res) => {
         .populate('driver', 'name mobile')
         .populate('vehicle', 'carNumber model type brand ownerName isOutsideCar buyAmount')
         .populate('leadId', 'clientName leadId status totalAmount')
-        .populate('bookingRef', 'bookingId clientCode clientName totalAmount advancePaid guestFuelFilled guestFuelAmount balanceDue bookingStatus paymentStatus travelStartDate travelEndDate itinerary vehicleType client')
+        .populate('bookingRef', 'bookingId clientCode clientName totalAmount advancePaid guestFuelFilled guestFuelAmount balanceDue bookingStatus paymentStatus travelStartDate travelEndDate vehicleType client')
         .sort({ date: 1, time: 1 })
         .lean();
+
+    // Fetch minimal booking itinerary only for duties missing vendor info on the duty/vehicle itself
+    const missingVendorBookingIds = [];
+    const seenMissingBkg = new Set();
+    for (const d of duties) {
+        if (d.vehicle && !d.vehicle.isOutsideCar) continue;
+        if (!d.vendorName && !d.ownerName && !d.vehicle?.ownerName && d.bookingRef?._id) {
+            const bid = String(d.bookingRef._id);
+            if (!seenMissingBkg.has(bid)) {
+                seenMissingBkg.add(bid);
+                missingVendorBookingIds.push(d.bookingRef._id);
+            }
+        }
+    }
+
+    const itineraryByBookingId = new Map();
+    if (missingVendorBookingIds.length > 0) {
+        const bkgsWithItin = await Booking.find({ _id: { $in: missingVendorBookingIds } })
+            .select('itinerary.dayNo itinerary.date itinerary.ownerName itinerary.vendorName itinerary.buyAmount')
+            .lean();
+        bkgsWithItin.forEach(b => {
+            itineraryByBookingId.set(String(b._id), b.itinerary || []);
+        });
+    }
 
     // Enrich missing vendorName / ownerName from linked booking itinerary or vehicle
     for (const d of duties) {
@@ -98,17 +122,20 @@ const getDRSDuties = asyncHandler(async (req, res) => {
             if (d.vehicle?.ownerName) {
                 d.vendorName = d.vehicle.ownerName;
                 d.ownerName = d.vehicle.ownerName;
-            } else if (Array.isArray(d.bookingRef?.itinerary)) {
-                const dDateStr = d.date ? new Date(d.date).toISOString().split('T')[0] : '';
-                const matchItin = d.bookingRef.itinerary.find(it => {
-                    const itDate = it.date ? new Date(it.date).toISOString().split('T')[0] : '';
-                    return (d.dayNo && it.dayNo === d.dayNo) || (dDateStr && itDate === dDateStr);
-                });
-                if (matchItin && (matchItin.ownerName || matchItin.vendorName)) {
-                    d.vendorName = matchItin.ownerName || matchItin.vendorName;
-                    d.ownerName = d.vendorName;
-                    if (matchItin.buyAmount !== undefined && !d.vendorPayout) {
-                        d.vendorPayout = Number(matchItin.buyAmount) || 0;
+            } else if (d.bookingRef?._id) {
+                const itinList = itineraryByBookingId.get(String(d.bookingRef._id));
+                if (Array.isArray(itinList) && itinList.length > 0) {
+                    const dDateStr = d.date ? new Date(d.date).toISOString().split('T')[0] : '';
+                    const matchItin = itinList.find(it => {
+                        const itDate = it.date ? new Date(it.date).toISOString().split('T')[0] : '';
+                        return (d.dayNo && it.dayNo === d.dayNo) || (dDateStr && itDate === dDateStr);
+                    });
+                    if (matchItin && (matchItin.ownerName || matchItin.vendorName)) {
+                        d.vendorName = matchItin.ownerName || matchItin.vendorName;
+                        d.ownerName = d.vendorName;
+                        if (matchItin.buyAmount !== undefined && !d.vendorPayout) {
+                            d.vendorPayout = Number(matchItin.buyAmount) || 0;
+                        }
                     }
                 }
             }
@@ -260,6 +287,7 @@ const createDRSDuty = asyncHandler(async (req, res) => {
                 driver: driver || null,
                 vehicle: vehicle || null,
                 customDriverName: customDriverName || '',
+                driverMobile: req.body.driverMobile || '',
                 customCarNumber: customCarNumber || '',
                 vendorName: vendorName || ownerName || '',
                 vendorPayout: Number(vendorPayout || buyAmount) || 0,
@@ -277,6 +305,9 @@ const createDRSDuty = asyncHandler(async (req, res) => {
             const dText = i === 0 ? (dutyText || itinerary || 'City Duty') : (i === totalDays - 1 ? 'City Tour & Drop' : 'City Sightseeing');
             for (let vIdx = 0; vIdx < incomingVehicles.length; vIdx++) {
                 const vItem = incomingVehicles[vIdx];
+                const cleanDriverId = (vItem.driver && mongoose.isValidObjectId(vItem.driver)) ? vItem.driver : null;
+                const cleanVehicleId = (vItem.vehicle && mongoose.isValidObjectId(vItem.vehicle)) ? vItem.vehicle : null;
+                const isOutsideVehicle = Boolean(vItem.isOutsideCar || vItem.vendorName || (!cleanVehicleId && vItem.customCarNumber));
                 bookingItinerary.push({
                     dayNo: i + 1,
                     carIndex: vIdx + 1,
@@ -288,11 +319,12 @@ const createDRSDuty = asyncHandler(async (req, res) => {
                     vehicleType: vItem.carType || carType || 'Sedan',
                     vehicleCount: 1,
                     amount: (i === 0 && vIdx === 0) ? totalRev : 0,
-                    driver: vItem.driver || null,
-                    vehicle: vItem.vehicle || null,
+                    driver: cleanDriverId,
+                    vehicle: cleanVehicleId,
                     driverName: vItem.customDriverName || '',
+                    driverPhone: vItem.driverMobile || req.body.driverMobile || '',
                     vehicleNumber: vItem.customCarNumber || '',
-                    isOutsideCar: Boolean(vItem.isOutsideCar || vItem.vendorName),
+                    isOutsideCar: isOutsideVehicle,
                     ownerName: vItem.vendorName || '',
                     vendorName: vItem.vendorName || '',
                     buyAmount: Number(vItem.vendorPayout) || 0
@@ -471,6 +503,7 @@ const createDRSDuty = asyncHandler(async (req, res) => {
             driver: driver || null,
             vehicle: vehicle || null,
             customDriverName: customDriverName || '',
+            driverMobile: req.body.driverMobile || '',
             customCarNumber: customCarNumber || '',
             vendorName: vendorName || ownerName || '',
             vendorPayout: Number(vendorPayout || buyAmount) || 0,
@@ -484,8 +517,11 @@ const createDRSDuty = asyncHandler(async (req, res) => {
 
         for (let vIdx = 0; vIdx < incomingVehicles.length; vIdx++) {
             const vItem = incomingVehicles[vIdx];
-            const isOutside = Boolean(vItem.isOutsideCar || vItem.vendorName || (!vItem.vehicle && vItem.customCarNumber));
+            const cleanDriverId = (vItem.driver && mongoose.isValidObjectId(vItem.driver)) ? vItem.driver : null;
+            const cleanVehicleId = (vItem.vehicle && mongoose.isValidObjectId(vItem.vehicle)) ? vItem.vehicle : null;
+            const isOutside = Boolean(vItem.isOutsideCar || vItem.vendorName || (!cleanVehicleId && vItem.customCarNumber));
             const vPayout = Number(vItem.vendorPayout) || 0;
+            const effDriverMobile = vItem.driverMobile || req.body.driverMobile || '';
 
             const duty = await DRSDuty.create({
                 company,
@@ -496,9 +532,10 @@ const createDRSDuty = asyncHandler(async (req, res) => {
                 time: time || '09:00 AM',
                 carType: vItem.carType || carType || 'Sedan',
                 customCarNumber: vItem.customCarNumber || '',
-                driver: vItem.driver || null,
+                driver: cleanDriverId,
                 customDriverName: vItem.customDriverName || '',
-                vehicle: vItem.vehicle || null,
+                driverMobile: effDriverMobile,
+                vehicle: cleanVehicleId,
                 itinerary: dText,
                 duty: dText,
                 dayNo: i + 1,
@@ -509,7 +546,7 @@ const createDRSDuty = asyncHandler(async (req, res) => {
                 km: km || '',
                 cOut: cOut || '',
                 paymentStatus: (advance >= totalRev && totalRev > 0) ? 'Full Received' : (advance > 0 ? 'Advance Received' : 'Pending'),
-                status: status || (vItem.driver || vItem.customDriverName ? 'Assigned' : 'Scheduled'),
+                status: status || (cleanDriverId || vItem.customDriverName ? 'Assigned' : 'Scheduled'),
                 stayType: req.body.stayType || 'Same Day Return',
                 leadId: validLeadObjectId || null,
                 bookingId: bookingId || null,

@@ -73,6 +73,10 @@ const drsDutySchema = new mongoose.Schema({
         type: String,
         default: ''
     },
+    driverMobile: {
+        type: String,
+        default: ''
+    },
     vehicle: {
         type: mongoose.Schema.Types.ObjectId,
         ref: 'Vehicle',
