@@ -1047,7 +1047,14 @@ const getAllVehicles = asyncHandler(async (req, res) => {
     };
     if (type === 'outside') {
         query.isOutsideCar = true;
-        query.vehicleSource = { $ne: 'Fleet' };
+        query.$and = [
+            {
+                $or: [
+                    { vehicleSource: { $ne: 'Fleet' } },
+                    { transactionType: 'Sell' }
+                ]
+            }
+        ];
     } else if (type === 'event_all') {
         query.isOutsideCar = true;
     } else if (type === 'fleet') {
@@ -1171,6 +1178,7 @@ const getAllVehicles = asyncHandler(async (req, res) => {
             }
 
             vehicles = vehicles.filter(v => {
+                if (v.transactionType === 'Sell') return true;
                 const plate = normalizePlate(v.carNumber?.split('#')[0] || '');
                 return !fleetNormSet.has(plate);
             });
@@ -1191,6 +1199,7 @@ const getAllVehicles = asyncHandler(async (req, res) => {
         }).select('carNumber').lean();
         const fleetNormSet = new Set(fleetVehs.map(fv => normalizePlate(fv.carNumber)).filter(Boolean));
         vehicles = vehicles.filter(v => {
+            if (v.transactionType === 'Sell') return true;
             const plate = normalizePlate(v.carNumber?.split('#')[0] || '');
             return !fleetNormSet.has(plate);
         });

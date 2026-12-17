@@ -233,7 +233,7 @@ async function syncOutsideCarFromDuty(duty, existingBooking = null) {
  * Propagate changes made from Outside Cars page into linked DRSDuty and Booking.
  */
 async function syncFromVehicleUpdate(vehicleDoc) {
-    if (!vehicleDoc || !vehicleDoc.isOutsideCar) return;
+    if (!vehicleDoc || !vehicleDoc.isOutsideCar || vehicleDoc.transactionType === 'Sell') return;
 
     const cleanPlate = (vehicleDoc.carNumber || '').split('#')[0].trim().toUpperCase();
     const vendorName = (vehicleDoc.ownerName || '').trim();
