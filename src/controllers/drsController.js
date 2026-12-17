@@ -16,6 +16,42 @@ const Lead = require('../models/Lead');
 const Event = require('../models/Event');
 const { applyGuestFuelFloor } = require('../utils/guestFuel');
 
+const parseBackendTimeMins = (timeStr) => {
+    if (!timeStr) return 99999;
+    const s = String(timeStr).trim().toUpperCase();
+    if (!s) return 99999;
+    if (s === 'APG') return 99000;
+    if (s === 'TBA' || s === 'TBD' || s === 'N/A' || s === 'ON DUTY') return 99900;
+    const m = s.match(/^(\d{1,2})(?:[:.](\d{2}))?\s*(AM|PM)?(?:\s*(?:HRS?|HR|H))?(?:\s|$)/i);
+    if (m) {
+        let h = parseInt(m[1], 10);
+        const hasMins = m[2] !== undefined;
+        const min = hasMins ? parseInt(m[2], 10) : 0;
+        const mer = m[3] ? m[3].toUpperCase() : null;
+        if (!Number.isNaN(h) && !Number.isNaN(min) && min >= 0 && min < 60 && h >= 0 && h <= 24) {
+            if (mer === 'AM' && h === 12) h = 0;
+            else if (mer === 'PM' && h >= 1 && h < 12) h += 12;
+            else if (!mer && !hasMins && h >= 1 && h <= 6) h += 12;
+            if (h === 24 && min === 0) return 1440;
+            if (h >= 0 && h < 24) return h * 60 + min;
+        }
+    }
+    return 80000;
+};
+
+/** Sorts DRS duties chronologically by date and 24-hour time (12:00 AM -> 12:00 PM -> 11:59 PM -> APG/TBA). */
+const sortDutiesChronologically = (list) => {
+    list.sort((a, b) => {
+        const dA = a.date ? new Date(a.date).getTime() : 0;
+        const dB = b.date ? new Date(b.date).getTime() : 0;
+        if (dA !== dB) return dA - dB;
+        const tDiff = parseBackendTimeMins(a.time) - parseBackendTimeMins(b.time);
+        if (tDiff !== 0) return tDiff;
+        return (Number(a.carIndex) || 1) - (Number(b.carIndex) || 1);
+    });
+    return list;
+};
+
 // @desc    Get DRS duties for a company by date, view, or date range
 // @route   GET /api/drs/:companyId
 // @access  Private/AdminOrExecutive
@@ -142,6 +178,8 @@ const getDRSDuties = asyncHandler(async (req, res) => {
         }
     }
         
+    sortDutiesChronologically(duties);
+
     res.json(duties);
 });
 
@@ -1188,6 +1226,8 @@ const getDRSDutiesByVehicle = asyncHandler(async (req, res) => {
             populate: { path: 'client', select: 'name mobile _id' }
         })
         .sort({ time: 1 });
+
+    sortDutiesChronologically(duties);
 
     res.json(duties);
 });
