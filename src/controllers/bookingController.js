@@ -1112,16 +1112,15 @@ const assignBookingDrivers = asyncHandler(async (req, res) => {
             booking.markModified('itinerary');
         }
 
-        // Check if multiple cars exist across dates
+        // Store baseline car count (min cars across dates) so single-day extra cars do not inflate other dates
         const carCountByDate = {};
         for (const it of normalizedItinerary) {
             const dStr = it.date ? String(it.date).slice(0, 10) : 'unknown';
             carCountByDate[dStr] = (carCountByDate[dStr] || 0) + 1;
         }
-        const maxCars = Math.max(1, ...Object.values(carCountByDate));
-        if (maxCars > 1) {
-            booking.numberOfCars = maxCars;
-        }
+        const dateCarCounts = Object.values(carCountByDate);
+        const minCars = dateCarCounts.length > 0 ? Math.min(...dateCarCounts) : 1;
+        booking.numberOfCars = Math.max(1, minCars);
 
         // Preserve booking agreed totalAmount and calculate balanceDue
         const fuelDeduction = (booking.guestFuelFilled || Number(booking.guestFuelAmount) > 0) ? (Number(booking.guestFuelAmount) || 0) : 0;
@@ -1160,6 +1159,7 @@ const assignBookingDrivers = asyncHandler(async (req, res) => {
             ? 'Full Received'
             : (booking.advancePaid > 0 ? 'Advance Received' : 'Pending');
 
+        const carCounterByDate = {};
         for (const [idx, day] of normalizedItinerary.entries()) {
             const dayNo = day.dayNo || (idx + 1);
             let dateStr = null;
@@ -1168,6 +1168,9 @@ const assignBookingDrivers = asyncHandler(async (req, res) => {
                     dateStr = new Date(day.date).toISOString().split('T')[0];
                 } catch (_) {}
             }
+            const dateCounterKey = dateStr || `day_${dayNo}`;
+            carCounterByDate[dateCounterKey] = (carCounterByDate[dateCounterKey] || 0) + 1;
+            const carIndex = Number(day.carIndex) || carCounterByDate[dateCounterKey];
 
             const driverId = day.driver;
             const driverName = day.driverName || '';
@@ -1195,18 +1198,24 @@ const assignBookingDrivers = asyncHandler(async (req, res) => {
             const dutyText = day.duty || day.description || 'Scheduled Duty';
             const hotelDisplay = day.pickupPoint || booking.pickupPoint || booking.source || 'Direct';
 
-            // Match existing duty that hasn't already been claimed in this loop
-            let matchingDuty = candidateDuties.find(d => !syncedDutyIds.some(id => String(id) === String(d._id)) && d.dayNo === dayNo);
+            // Match existing duty that hasn't already been claimed in this loop:
+            // Priority 1: explicit drsDutyId, Priority 2: exact date + carIndex, Priority 3: exact date, Priority 4: dayNo fallback
+            const isClaimed = (d) => syncedDutyIds.some(id => String(id) === String(d._id));
+            const getDutyDateStr = (d) => {
+                if (!d.date) return '';
+                try { return new Date(d.date).toISOString().split('T')[0]; } catch (_) { return ''; }
+            };
+            let matchingDuty = day.drsDutyId
+                ? candidateDuties.find(d => !isClaimed(d) && String(d._id) === String(day.drsDutyId))
+                : null;
             if (!matchingDuty && dateStr) {
-                matchingDuty = candidateDuties.find(d => {
-                    if (syncedDutyIds.some(id => String(id) === String(d._id))) return false;
-                    if (!d.date) return false;
-                    try {
-                        return new Date(d.date).toISOString().split('T')[0] === dateStr;
-                    } catch (_) {
-                        return false;
-                    }
-                });
+                matchingDuty = candidateDuties.find(d => !isClaimed(d) && getDutyDateStr(d) === dateStr && Number(d.carIndex || 1) === carIndex);
+            }
+            if (!matchingDuty && dateStr) {
+                matchingDuty = candidateDuties.find(d => !isClaimed(d) && getDutyDateStr(d) === dateStr);
+            }
+            if (!matchingDuty && !dateStr) {
+                matchingDuty = candidateDuties.find(d => !isClaimed(d) && d.dayNo === dayNo);
             }
 
             const cleanCarNum = String(vehicleNumber || '').trim().toUpperCase();
@@ -1246,6 +1255,7 @@ const assignBookingDrivers = asyncHandler(async (req, res) => {
                 matchingDuty.clientName = booking.clientName;
                 matchingDuty.mobileNumber = booking.mobileNumber;
                 matchingDuty.dayNo = dayNo;
+                matchingDuty.carIndex = carIndex;
                 if (day.date) matchingDuty.date = new Date(day.date);
                 matchingDuty.time = day.time || '09:00 AM';
                 matchingDuty.hotel = hotelDisplay;
@@ -1299,6 +1309,7 @@ const assignBookingDrivers = asyncHandler(async (req, res) => {
                     duty: dutyText,
                     itinerary: dutyText,
                     dayNo: dayNo,
+                    carIndex: carIndex,
                     carType: day.vehicleType || booking.vehicleType || 'Innova Crysta',
                     driver: driverId,
                     customDriverName: driverName,
