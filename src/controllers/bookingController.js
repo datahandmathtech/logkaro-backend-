@@ -1030,16 +1030,24 @@ const assignBookingDrivers = asyncHandler(async (req, res) => {
             const driverId = day.driverId && day.driverId !== 'custom' && day.driverId !== '__custom__' ? day.driverId : null;
             let vehicleId = day.vehicleId && day.vehicleId !== 'custom' && day.vehicleId !== '__custom__' ? day.vehicleId : (day.vehicle || null);
             let vehicleNumber = day.vehicleNumber || day.customCarNumber || '';
+            const rawOwnerClean = String(day.ownerName || day.vendorName || '').trim();
+            const hasRealExternalVendor = Boolean(rawOwnerClean && !/^(outside\s*vendor|company)$/i.test(rawOwnerClean));
+            const hasRealBuyAmt = day.buyAmount !== undefined && day.buyAmount !== '' && Number(day.buyAmount) > 0;
+            const candidateFleet = (hasRealExternalVendor || hasRealBuyAmt || day.vehicleId === 'custom' || day.vehicleId === '__custom__')
+                ? null
+                : findFleetVehicle(vehicleId, vehicleNumber);
             const isExplicitOutside = Boolean(
-                day.isOutside ||
-                day.isOutsideCar ||
-                day.vehicleSource === 'External' ||
-                day.vehicleId === 'custom' ||
-                day.vehicleId === '__custom__' ||
-                (day.ownerName && day.ownerName.trim() && !/^company/i.test(day.ownerName)) ||
-                (day.buyAmount !== undefined && day.buyAmount !== '' && Number(day.buyAmount) > 0)
+                !candidateFleet && (
+                    day.isOutside ||
+                    day.isOutsideCar ||
+                    day.vehicleSource === 'External' ||
+                    day.vehicleId === 'custom' ||
+                    day.vehicleId === '__custom__' ||
+                    hasRealExternalVendor ||
+                    hasRealBuyAmt
+                )
             );
-            const matchedFleet = isExplicitOutside ? null : findFleetVehicle(vehicleId, vehicleNumber);
+            const matchedFleet = isExplicitOutside ? null : (candidateFleet || findFleetVehicle(vehicleId, vehicleNumber));
             const isCompanyFleetCar = Boolean(matchedFleet);
             if (matchedFleet) {
                 vehicleId = matchedFleet._id;
@@ -1177,16 +1185,24 @@ const assignBookingDrivers = asyncHandler(async (req, res) => {
             const driverPhone = day.driverPhone || '';
             let vehicleId = day.vehicle;
             let vehicleNumber = day.vehicleNumber || '';
+            const rawOwnerClean = String(day.ownerName || day.vendorName || '').trim();
+            const hasRealExternalVendor = Boolean(rawOwnerClean && !/^(outside\s*vendor|company)$/i.test(rawOwnerClean));
+            const hasRealBuyAmt = day.buyAmount !== undefined && day.buyAmount !== '' && Number(day.buyAmount) > 0;
+            const candidateFleet = (hasRealExternalVendor || hasRealBuyAmt || day.vehicleId === 'custom' || day.vehicleId === '__custom__')
+                ? null
+                : findFleetVehicle(vehicleId, vehicleNumber);
             const isExplicitOutside = Boolean(
-                day.isOutside ||
-                day.isOutsideCar ||
-                day.vehicleSource === 'External' ||
-                day.vehicleId === 'custom' ||
-                day.vehicleId === '__custom__' ||
-                (day.ownerName && day.ownerName.trim() && !/^company/i.test(day.ownerName)) ||
-                (day.buyAmount !== undefined && day.buyAmount !== '' && Number(day.buyAmount) > 0)
+                !candidateFleet && (
+                    day.isOutside ||
+                    day.isOutsideCar ||
+                    day.vehicleSource === 'External' ||
+                    day.vehicleId === 'custom' ||
+                    day.vehicleId === '__custom__' ||
+                    hasRealExternalVendor ||
+                    hasRealBuyAmt
+                )
             );
-            const matchedFleet = isExplicitOutside ? null : findFleetVehicle(vehicleId, vehicleNumber);
+            const matchedFleet = isExplicitOutside ? null : (candidateFleet || findFleetVehicle(vehicleId, vehicleNumber));
             const isCompanyFleetCar = Boolean(matchedFleet);
             if (matchedFleet) {
                 vehicleId = matchedFleet._id;

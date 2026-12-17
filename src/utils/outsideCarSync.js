@@ -40,18 +40,49 @@ async function syncOutsideCarFromDuty(duty, existingBooking = null) {
         isReadyForOutsideFleet
     );
 
-    // Case 1: Duty is NOT an outside car or not yet assigned (clean up dummy/existing outside vehicle)
+    const isVehOwnedByOtherDuty = async (vehDoc, currentDutyId) => {
+        if (!vehDoc || !currentDutyId) return false;
+        if (vehDoc.drsRef && String(vehDoc.drsRef) !== String(currentDutyId)) {
+            const ownerStillExists = await DRSDuty.exists({ _id: vehDoc.drsRef });
+            if (ownerStillExists) return true;
+        }
+        const usedByOtherDuty = await DRSDuty.exists({
+            _id: { $ne: currentDutyId },
+            outsideVehicleRef: vehDoc._id
+        });
+        if (usedByOtherDuty && String(vehDoc.drsRef || '') !== String(currentDutyId)) {
+            return true;
+        }
+        return false;
+    };
+
+    // Case 1: Duty is NOT an outside car or not yet assigned (clean up only this duty's outside vehicle)
     if (!isOutsideDuty) {
-        if (duty.outsideVehicleRef) {
-            try {
-                await Vehicle.deleteOne({ _id: duty.outsideVehicleRef, company: duty.company, isOutsideCar: true });
-            } catch (_) {}
-            duty.outsideVehicleRef = null;
-        } else {
-            // Also clean up any vehicle linked by drsRef
+        if (duty._id) {
             try {
                 await Vehicle.deleteMany({ drsRef: duty._id, company: duty.company, isOutsideCar: true });
             } catch (_) {}
+        }
+        if (duty.outsideVehicleRef) {
+            try {
+                const sharedByAnother = duty._id
+                    ? await DRSDuty.exists({ _id: { $ne: duty._id }, outsideVehicleRef: duty.outsideVehicleRef })
+                    : false;
+                if (!sharedByAnother) {
+                    await Vehicle.deleteOne({
+                        _id: duty.outsideVehicleRef,
+                        company: duty.company,
+                        isOutsideCar: true,
+                        $or: [{ drsRef: duty._id }, { drsRef: null }, { drsRef: { $exists: false } }]
+                    });
+                }
+            } catch (_) {}
+            duty.outsideVehicleRef = null;
+            if (duty._id) {
+                try {
+                    await DRSDuty.updateOne({ _id: duty._id }, { $set: { outsideVehicleRef: null } });
+                } catch (_) {}
+            }
         }
         return null;
     }
@@ -69,11 +100,14 @@ async function syncOutsideCarFromDuty(duty, existingBooking = null) {
     const bkgCodePart = String(bkgCode || duty.bookingRef || duty._id).slice(-6);
     const carKey = `${cleanPlate}#${dateStr || 'duty'}#${bkgCodePart}`;
 
-    // Lookup existing Outside Car record with multi-stage priority
+    // Lookup existing Outside Car record with strict per-duty ownership isolation
     let outVeh = null;
 
     if (duty.outsideVehicleRef) {
-        outVeh = await Vehicle.findOne({ _id: duty.outsideVehicleRef, company: duty.company });
+        const candidate = await Vehicle.findOne({ _id: duty.outsideVehicleRef, company: duty.company });
+        if (candidate && !(await isVehOwnedByOtherDuty(candidate, duty._id))) {
+            outVeh = candidate;
+        }
     }
 
     if (!outVeh && duty._id) {
@@ -85,14 +119,18 @@ async function syncOutsideCarFromDuty(duty, existingBooking = null) {
             bookingRef: duty.bookingRef,
             company: duty.company,
             isOutsideCar: true,
-            itineraryDayNo: duty.dayNo
+            itineraryDayNo: duty.dayNo,
+            carIndex: duty.carIndex || 1,
+            $or: [{ drsRef: duty._id }, { drsRef: null }, { drsRef: { $exists: false } }]
         };
-        if (duty.carIndex) query.carIndex = duty.carIndex;
-        outVeh = await Vehicle.findOne(query);
+        const candidate = await Vehicle.findOne(query);
+        if (candidate && !(await isVehOwnedByOtherDuty(candidate, duty._id))) {
+            outVeh = candidate;
+        }
     }
 
     if (!outVeh && cleanPlate) {
-        // Fallback matching by plate and date / bookingCode
+        // Fallback matching by plate and date / bookingCode (only claim unowned or self-owned records)
         const matchConditions = [
             { carNumber: carKey },
             { carNumber: { $regex: new RegExp(`^${cleanPlate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}#${dateStr || ''}`, 'i') } }
@@ -100,11 +138,17 @@ async function syncOutsideCarFromDuty(duty, existingBooking = null) {
         if (bkgCode) {
             matchConditions.push({ bookingCode: bkgCode, createdAt: duty.date ? new Date(duty.date) : { $exists: true } });
         }
-        outVeh = await Vehicle.findOne({
+        const candidate = await Vehicle.findOne({
             company: duty.company,
             isOutsideCar: true,
-            $or: matchConditions
+            $and: [
+                { $or: matchConditions },
+                { $or: [{ drsRef: duty._id }, { drsRef: null }, { drsRef: { $exists: false } }] }
+            ]
         });
+        if (candidate && !(await isVehOwnedByOtherDuty(candidate, duty._id))) {
+            outVeh = candidate;
+        }
     }
 
     const vehPayload = {
@@ -140,7 +184,16 @@ async function syncOutsideCarFromDuty(duty, existingBooking = null) {
             outVeh.carNumber = carKey;
         }
         Object.assign(outVeh, vehPayload);
-        await outVeh.save();
+        try {
+            await outVeh.save();
+        } catch (saveErr) {
+            if (saveErr.code === 11000) {
+                outVeh.carNumber = `${carKey}#${String(duty._id).slice(-4)}`;
+                await outVeh.save();
+            } else {
+                throw saveErr;
+            }
+        }
     } else {
         vehPayload.carNumber = carKey;
         try {
