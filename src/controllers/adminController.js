@@ -34,6 +34,37 @@ const {
     updateFinancialTransaction
 } = require('../services/transactionSyncService');
 
+const resolveFuelBankMeta = async (companyId, paymentMode, bankAccountId, paidBy = 'Company') => {
+    const cleanBankId = (bankAccountId && bankAccountId !== 'null' && bankAccountId !== 'undefined' && bankAccountId !== '') ? bankAccountId : null;
+    if (paidBy !== 'Company') {
+        return {
+            bankAccount: null,
+            bankName: '',
+            resolvedPaymentMode: paymentMode || (paidBy === 'Guest' ? 'Guest' : 'Others')
+        };
+    }
+    if (isCashMode(paymentMode, cleanBankId)) {
+        return {
+            bankAccount: null,
+            bankName: '',
+            resolvedPaymentMode: paymentMode || 'Cash'
+        };
+    }
+    let bank = null;
+    if (cleanBankId) {
+        bank = await BankAccount.findById(cleanBankId).select('_id bankName').lean();
+    }
+    if (!bank && companyId) {
+        bank = await BankAccount.findOne({ company: companyId, isDefault: true, isActive: { $ne: false } }).select('_id bankName').lean()
+            || await BankAccount.findOne({ company: companyId, isActive: { $ne: false } }).select('_id bankName').lean();
+    }
+    return {
+        bankAccount: bank?._id || null,
+        bankName: bank?.bankName || '',
+        resolvedPaymentMode: paymentMode || 'Bank Transfer'
+    };
+};
+
 // Helper to check granular permissions for Executives
 const hasModuleAccess = (user, moduleKey, subKey = null) => {
     if (!user) return false;
@@ -2414,6 +2445,7 @@ const addBorderTax = asyncHandler(async (req, res) => {
             type: 'OUT',
             category: 'Border Tax',
             description: `Border Tax (${borderName}) for Vehicle ${veh?.carNumber || ''}`,
+            vendorName: borderName ? String(borderName).trim() : '',
             reference: remarks || borderName || resolvedBankName || '',
             receiptPhoto: receiptPhoto || '',
             user: req.user?._id,
@@ -3541,6 +3573,7 @@ const addMaintenanceRecord = asyncHandler(async (req, res) => {
             type: 'OUT',
             category: 'Vehicle Maintenance',
             description: `Maintenance (${category || maintenanceType}) for Vehicle ${veh?.carNumber || ''}`,
+            vendorName: garageName ? String(garageName).trim() : '',
             reference: billNumber || '',
             receiptPhoto: req.file ? req.file.path : '',
             user: req.user?._id,
@@ -3892,6 +3925,7 @@ const updateMaintenanceRecord = asyncHandler(async (req, res) => {
                 type: 'OUT',
                 category: 'Vehicle Maintenance',
                 description: `Maintenance (${updated.category || updated.maintenanceType}) for Vehicle ${veh?.carNumber || ''}`,
+                vendorName: updated.garageName ? updated.garageName.trim() : '',
                 reference: updated.billNumber || '',
                 receiptPhoto: updated.billPhoto || '',
                 user: req.user?._id,
@@ -3920,6 +3954,7 @@ const updateMaintenanceRecord = asyncHandler(async (req, res) => {
             type: 'OUT',
             category: 'Parking & Toll',
             description: `Parking / Misc (${updated.location || 'Parking'})`,
+            vendorName: (updated.location && updated.location !== 'Not Specified') ? updated.location.trim() : '',
             reference: updated.location || '',
             receiptPhoto: updated.receiptPhoto || '',
             user: req.user?._id,
@@ -4399,6 +4434,10 @@ const addFuelEntry = asyncHandler(async (req, res) => {
         return res.status(400).json({ message: 'Please provide all required fields' });
     }
 
+    const isOtherFuel = paymentSource === 'Others' || paymentBy === 'Others' || paymentMode === 'Others' || paymentMode === 'Other' || String(paymentMode || '').toLowerCase().includes('personal');
+    const effectivePaidBy = (paymentSource === 'Guest' || paymentSource === 'Guest / Client' || paymentBy === 'Guest') ? 'Guest' : (isOtherFuel ? 'Others' : 'Company');
+    const bankMeta = await resolveFuelBankMeta(companyId, paymentMode, req.body.bankAccountId, effectivePaidBy);
+
     const fuelEntry = await Fuel.create({
         vehicle: vehicleId,
         company: companyId,
@@ -4409,7 +4448,9 @@ const addFuelEntry = asyncHandler(async (req, res) => {
         rate: Number(rate),
         odometer: Number(odometer),
         stationName,
-        paymentMode,
+        paymentMode: bankMeta.resolvedPaymentMode,
+        bankAccount: bankMeta.bankAccount,
+        bankName: bankMeta.bankName,
         paymentSource: paymentSource || 'Office',
         paymentBy: paymentBy || '',
         driver,
@@ -4421,8 +4462,6 @@ const addFuelEntry = asyncHandler(async (req, res) => {
     });
 
     // 1. By Company Deduction (Cash vs Bank)
-    const isOtherFuel = paymentSource === 'Others' || paymentBy === 'Others' || paymentMode === 'Others' || paymentMode === 'Other' || String(paymentMode || '').toLowerCase().includes('personal');
-    const effectivePaidBy = (paymentSource === 'Guest' || paymentBy === 'Guest') ? 'Guest' : (isOtherFuel ? 'Others' : 'Company');
     if (effectivePaidBy === 'Company') {
         const veh = await Vehicle.findById(vehicleId);
         await recordFinancialTransaction({
@@ -4431,11 +4470,12 @@ const addFuelEntry = asyncHandler(async (req, res) => {
             sourceType: 'Fuel',
             amount: Number(amount),
             date: date || fuelEntry.date,
-            paymentMode,
-            bankAccountId: req.body.bankAccountId || null,
+            paymentMode: bankMeta.resolvedPaymentMode,
+            bankAccountId: bankMeta.bankAccount || req.body.bankAccountId || null,
             type: 'OUT',
             category: 'Vehicle Fuel',
             description: `Fuel (${fuelType} - ${quantity}L) for Vehicle ${veh?.carNumber || ''} at ${stationName || 'Pump'}`,
+            vendorName: stationName ? String(stationName).trim() : '',
             reference: stationName || '',
             receiptPhoto: slipPhoto || '',
             user: req.user?._id,
@@ -4534,8 +4574,51 @@ const getFuelEntries = asyncHandler(async (req, res) => {
 
     const entries = await Fuel.find(query)
         .populate('vehicle', 'carNumber model')
+        .populate('bankAccount', 'bankName accountNumber accountHolderName')
         .populate('createdBy', 'name')
-        .sort({ date: -1, odometer: -1 });
+        .sort({ date: -1, odometer: -1 })
+        .lean();
+
+    if (entries.length > 0) {
+        const entryIds = entries.map((e) => e._id);
+        const [bankTxs, cashTxs] = await Promise.all([
+            BankTransaction.find({ sourceType: 'Fuel', sourceId: { $in: entryIds } })
+                .populate('bankAccount', 'bankName accountNumber accountHolderName')
+                .select('sourceId bankAccount bankName paymentMode')
+                .lean(),
+            CashTransaction.find({ sourceType: 'Fuel', sourceId: { $in: entryIds } })
+                .select('sourceId')
+                .lean()
+        ]);
+
+        const bankBySource = new Map(bankTxs.map((t) => [String(t.sourceId), t]));
+        const cashSet = new Set(cashTxs.map((t) => String(t.sourceId)));
+
+        for (const e of entries) {
+            const isOther = e.paymentSource === 'Others' || e.paymentBy === 'Others' || e.paymentMode === 'Others' || e.paymentMode === 'Other' || String(e.paymentMode || '').toLowerCase().includes('personal');
+            const isGuest = e.paymentSource === 'Guest' || e.paymentSource === 'Guest / Client' || e.paymentBy === 'Guest';
+            const linkedBankTx = bankBySource.get(String(e._id));
+            const hasCashTx = cashSet.has(String(e._id));
+
+            if (linkedBankTx && !isOther && !isGuest) {
+                if (!e.bankAccount && linkedBankTx.bankAccount) e.bankAccount = linkedBankTx.bankAccount;
+                if (!e.bankName) e.bankName = linkedBankTx.bankAccount?.bankName || linkedBankTx.bankName || '';
+                if (!e.paymentMode || String(e.paymentMode).toLowerCase() === 'cash') {
+                    e.paymentMode = linkedBankTx.paymentMode || 'Bank Transfer';
+                }
+                e.paymentChannel = 'Bank';
+            } else if ((e.bankAccount || e.bankName) && !isOther && !isGuest && !String(e.paymentMode || '').toLowerCase().includes('cash')) {
+                if (!e.bankName && e.bankAccount?.bankName) e.bankName = e.bankAccount.bankName;
+                e.paymentChannel = 'Bank';
+            } else if (isOther) {
+                e.paymentChannel = 'Others';
+            } else if (isGuest) {
+                e.paymentChannel = 'Guest';
+            } else if (hasCashTx || !e.bankAccount) {
+                e.paymentChannel = 'Cash';
+            }
+        }
+    }
 
     res.json(entries);
 });
@@ -4585,6 +4668,14 @@ const updateFuelEntry = asyncHandler(async (req, res) => {
     if (req.body.client !== undefined) entry.client = req.body.client || null;
     if (req.body.drsDuty !== undefined) entry.drsDuty = req.body.drsDuty || null;
 
+    const isOtherFuel = entry.paymentSource === 'Others' || entry.paymentBy === 'Others' || entry.paymentMode === 'Others' || entry.paymentMode === 'Other' || String(entry.paymentMode || '').toLowerCase().includes('personal') || req.body.paymentMode === 'Others';
+    const effectivePaidBy = (entry.paymentSource === 'Guest' || entry.paymentSource === 'Guest / Client' || entry.paymentBy === 'Guest') ? 'Guest' : (isOtherFuel ? 'Others' : 'Company');
+    const targetBankId = req.body.bankAccountId !== undefined ? req.body.bankAccountId : entry.bankAccount;
+    const bankMeta = await resolveFuelBankMeta(entry.company, entry.paymentMode, targetBankId, effectivePaidBy);
+    entry.paymentMode = bankMeta.resolvedPaymentMode;
+    entry.bankAccount = bankMeta.bankAccount;
+    entry.bankName = bankMeta.bankName;
+
     await entry.save();
 
     // Sync Client Ledger for Guest Fuel
@@ -4594,8 +4685,6 @@ const updateFuelEntry = asyncHandler(async (req, res) => {
     await recalculateFuelMetrics(entry.vehicle);
 
     const veh = await Vehicle.findById(entry.vehicle);
-    const isOtherFuel = entry.paymentSource === 'Others' || entry.paymentBy === 'Others' || entry.paymentMode === 'Others' || entry.paymentMode === 'Other' || String(entry.paymentMode || '').toLowerCase().includes('personal') || req.body.paymentMode === 'Others';
-    const effectivePaidBy = (entry.paymentSource === 'Guest' || entry.paymentBy === 'Guest') ? 'Guest' : (isOtherFuel ? 'Others' : 'Company');
     await updateFinancialTransaction({
         companyId: entry.company,
         sourceId: entry._id,
@@ -4603,10 +4692,11 @@ const updateFuelEntry = asyncHandler(async (req, res) => {
         amount: entry.amount,
         date: entry.date,
         paymentMode: entry.paymentMode,
-        bankAccountId: req.body.bankAccountId || null,
+        bankAccountId: bankMeta.bankAccount || null,
         type: 'OUT',
         category: 'Vehicle Fuel',
         description: `Fuel (${entry.fuelType} - ${entry.quantity}L) for Vehicle ${veh?.carNumber || ''} at ${entry.stationName || 'Pump'}`,
+        vendorName: entry.stationName ? String(entry.stationName).trim() : '',
         reference: entry.stationName || '',
         receiptPhoto: entry.slipPhoto || '',
         user: req.user?._id,
@@ -5018,9 +5108,13 @@ const approveRejectExpense = asyncHandler(async (req, res) => {
             const finalSlipPhoto = (req.body.slipPhoto !== undefined) ? req.body.slipPhoto : (expense.slipPhoto || '');
 
             // Sanitize paymentSource — use Admin override if provided, else fallback to driver's
-            const validPaymentSources = ['Office', 'Guest'];
             const rawPaymentSource = paymentSource || expense.paymentSource || 'Office';
-            const finalPaymentSource = (rawPaymentSource.toLowerCase().includes('guest')) ? 'Guest' : 'Office';
+            const reqMode = req.body.paymentMode || '';
+            const isOtherFuel = rawPaymentSource === 'Others' || rawPaymentSource === 'Other' || reqMode === 'Others' || reqMode === 'Other' || String(reqMode).toLowerCase().includes('personal');
+            const isGuestFuel = rawPaymentSource.toLowerCase().includes('guest');
+            const finalPaymentSource = isGuestFuel ? 'Guest' : (isOtherFuel ? 'Others' : 'Office');
+            const effectivePaidBy = isGuestFuel ? 'Guest' : (isOtherFuel ? 'Others' : 'Company');
+            const bankMeta = await resolveFuelBankMeta(attendance.company, reqMode || 'Cash', req.body.bankAccountId, effectivePaidBy);
             
             // PaymentBy (Guest name / Office Payer name)
             const finalPaymentBy = paymentBy !== undefined ? paymentBy : (expense.paymentBy || '');
@@ -5028,7 +5122,7 @@ const approveRejectExpense = asyncHandler(async (req, res) => {
             const finalDrsDuty = req.body.drsDuty || req.body.updates?.drsDuty || null;
             const finalDate = date ? new Date(date) : (attendance.date ? new Date(attendance.date) : (expense.createdAt || new Date()));
 
-            console.log(`[approveRejectExpense] Creating fuel entry: vehicleId=${vehicleId}, date=${finalDate}, amount=${finalAmount}, qty=${finalQuantity}, rate=${finalRate}, odometer=${finalOdometer}, paymentSource=${finalPaymentSource}, paymentBy=${finalPaymentBy}, client=${finalClient}, drsDuty=${finalDrsDuty}`);
+            console.log(`[approveRejectExpense] Creating fuel entry: vehicleId=${vehicleId}, date=${finalDate}, amount=${finalAmount}, qty=${finalQuantity}, rate=${finalRate}, odometer=${finalOdometer}, paymentSource=${finalPaymentSource}, paymentBy=${finalPaymentBy}, mode=${bankMeta.resolvedPaymentMode}, bank=${bankMeta.bankName}`);
 
             // Dedup check: If admin already entered this fuel manually via Reports or Fuel page
             const existingFuel = await Fuel.findOne({
@@ -5054,6 +5148,11 @@ const approveRejectExpense = asyncHandler(async (req, res) => {
                 if (finalDrsDuty) existingFuel.drsDuty = finalDrsDuty;
                 if (finalPaymentSource) existingFuel.paymentSource = finalPaymentSource;
                 if (finalPaymentBy) existingFuel.paymentBy = finalPaymentBy;
+                if (req.body.paymentMode || req.body.bankAccountId) {
+                    existingFuel.paymentMode = bankMeta.resolvedPaymentMode;
+                    existingFuel.bankAccount = bankMeta.bankAccount;
+                    existingFuel.bankName = bankMeta.bankName;
+                }
                 await existingFuel.save();
                 fuelEntry = existingFuel;
                 await syncFuelToClientLedger(fuelEntry);
@@ -5068,6 +5167,9 @@ const approveRejectExpense = asyncHandler(async (req, res) => {
                     quantity: finalQuantity,
                     rate: finalRate,
                     odometer: finalOdometer,
+                    paymentMode: bankMeta.resolvedPaymentMode,
+                    bankAccount: bankMeta.bankAccount,
+                    bankName: bankMeta.bankName,
                     paymentSource: finalPaymentSource,
                     paymentBy: finalPaymentBy,
                     client: finalClient,
@@ -5085,7 +5187,7 @@ const approveRejectExpense = asyncHandler(async (req, res) => {
                 await syncFuelToClientLedger(fuelEntry);
 
                 // By Company (Office) Cash / Bank Ledger Sync
-                if (finalPaymentSource === 'Office') {
+                if (effectivePaidBy === 'Company') {
                     const veh = await Vehicle.findById(vehicleId);
                     await recordFinancialTransaction({
                         companyId: attendance.company,
@@ -5093,11 +5195,12 @@ const approveRejectExpense = asyncHandler(async (req, res) => {
                         sourceType: 'Fuel',
                         amount: finalAmount,
                         date: finalDate,
-                        paymentMode: req.body.paymentMode || 'Cash',
-                        bankAccountId: req.body.bankAccountId || null,
+                        paymentMode: bankMeta.resolvedPaymentMode,
+                        bankAccountId: bankMeta.bankAccount || req.body.bankAccountId || null,
                         type: 'OUT',
                         category: 'Vehicle Fuel',
                         description: `Fuel (${expense.fuelType || 'Diesel'} - ${finalQuantity}L) for Vehicle ${veh?.carNumber || ''} approved from attendance`,
+                        vendorName: req.body.stationName ? String(req.body.stationName).trim() : '',
                         reference: req.body.stationName || '',
                         receiptPhoto: finalSlipPhoto,
                         user: req.user?._id,
@@ -5251,6 +5354,7 @@ const addAdvance = asyncHandler(async (req, res) => {
             description: `Advance given to ${isStaffAdvance ? 'Staff' : 'Driver'} ${recipient.name} (${monthLabel} ${effectiveYear} Hisab) - ${remark || ''}`,
             driverRef: !isStaffAdvance ? recipient._id : null,
             driverName: !isStaffAdvance ? recipient.name : '',
+            vendorName: recipient.name || '',
             reference: paymentReference || '',
             user: req.user?._id,
             paidBy: effectivePaidBy
@@ -5537,6 +5641,8 @@ const updateAdvance = asyncHandler(async (req, res) => {
             category: isStaff ? 'Staff Advance' : 'Driver Advance',
             description: `Advance given to ${isStaff ? 'Staff' : 'Driver'}${recipientName ? ` ${recipientName}` : ''} (${monthLabel} ${updatedAdvance.year || ''} Hisab) - ${updatedAdvance.remark || ''}`,
             driverRef: recipientRefId,
+            driverName: !isStaff ? recipientName : '',
+            vendorName: recipientName || '',
             reference: updatedAdvance.paymentReference || '',
             user: req.user?._id,
             paidBy: effectivePaidBy
@@ -5592,6 +5698,7 @@ const addAllowance = asyncHandler(async (req, res) => {
             description: `Allowance (${allowance.type || 'Other'}) for Driver ${driverDoc?.name || ''} - ${allowance.remark || ''}`,
             driverRef: driverId,
             driverName: driverDoc?.name || '',
+            vendorName: driverDoc?.name || '',
             reference: allowance.remark || '',
             user: req.user?._id,
             paidBy: 'Company'
@@ -5661,6 +5768,7 @@ const updateAllowance = asyncHandler(async (req, res) => {
         description: `Allowance (${allowance.type || 'Other'}) for Driver ${driverDoc?.name || ''} - ${allowance.remark || ''}`,
         driverRef: allowance.driver,
         driverName: driverDoc?.name || '',
+        vendorName: driverDoc?.name || '',
         reference: allowance.remark || '',
         user: req.user?._id,
         paidBy: 'Company'
@@ -6276,6 +6384,7 @@ const addParkingEntry = asyncHandler(async (req, res) => {
             type: 'OUT',
             category: 'Parking & Toll',
             description: `Parking / Misc (${location || 'Parking'}) for Vehicle ${veh?.carNumber || ''}`,
+            vendorName: (location && location !== 'Not Specified') ? String(location).trim() : '',
             reference: location || '',
             receiptPhoto: receiptPhoto || '',
             user: req.user?._id,
@@ -6374,6 +6483,7 @@ const updateParkingEntry = asyncHandler(async (req, res) => {
             type: 'OUT',
             category: 'Parking & Toll',
             description: `Parking / Misc (${updatedParking.location || 'Parking'}) for Vehicle ${veh?.carNumber || ''}`,
+            vendorName: (updatedParking.location && updatedParking.location !== 'Not Specified') ? String(updatedParking.location).trim() : '',
             reference: updatedParking.location || '',
             receiptPhoto: updatedParking.receiptPhoto || '',
             user: req.user?._id,
@@ -8847,6 +8957,7 @@ const createLoan = asyncHandler(async (req, res) => {
             description: `Driver Loan disbursed to ${driverDoc?.name || 'Driver'} (Tenure: ${loan.tenureMonths} mos, EMI: ₹${loan.monthlyEMI}) - ${remarks || ''}`,
             driverRef: driverId,
             driverName: driverDoc?.name || '',
+            vendorName: driverDoc?.name || '',
             reference: remarks || '',
             user: req.user?._id,
             paidBy: 'Company'
@@ -8949,6 +9060,7 @@ const updateBorderTax = asyncHandler(async (req, res) => {
             type: 'OUT',
             category: 'Border Tax',
             description: `Border Tax (${updatedEntry.borderName}) for Vehicle ${veh?.carNumber || ''}`,
+            vendorName: updatedEntry.borderName ? String(updatedEntry.borderName).trim() : '',
             reference: updatedEntry.remarks || updatedEntry.borderName || resolvedBankName || '',
             receiptPhoto: updatedEntry.receiptPhoto || '',
             user: req.user?._id,
@@ -8995,6 +9107,7 @@ const markSalaryAsPaid = asyncHandler(async (req, res) => {
             type: 'OUT',
             category: 'Staff Salary',
             description: `Staff Salary paid to ${staffDoc?.name || 'Staff'} (${monthLabel} ${year})`,
+            vendorName: staffDoc?.name || '',
             reference: `Salary ${monthLabel} ${year}`,
             user: req.user?._id,
             paidBy: 'Company'
@@ -9351,7 +9464,9 @@ const settleVendorDues = asyncHandler(async (req, res) => {
                 type: 'OUT',
                 category: 'Vehicle Maintenance',
                 description: `Maintenance Settlement (${record.garageName ? record.garageName.trim() : 'Vendor'})${record.paymentStatus === 'Due' ? ' (Partial Payment)' : ''} for Vehicle ${veh?.carNumber || ''}`,
+                vendorName: record.garageName ? record.garageName.trim() : '',
                 reference: record.billNumber || '',
+                receiptPhoto: record.billPhoto || '',
                 user: req.user?._id,
                 paidBy: 'Company'
             });
@@ -9532,6 +9647,7 @@ const createVendorPayment = asyncHandler(async (req, res) => {
         paidBy: effectivePaidBy,
         referenceNumber: referenceNumber?.trim() || '',
         notes: notes?.trim() || '',
+        receiptPhoto: req.file ? req.file.path : (req.body.receiptPhoto || ''),
         createdBy: req.user?._id
     });
 
@@ -9549,7 +9665,9 @@ const createVendorPayment = asyncHandler(async (req, res) => {
             type: payment.paymentType === 'Paid' ? 'OUT' : 'IN',
             category: 'Vendor Settlement',
             description: `Outside Fleet Settlement (${payment.paymentType === 'Paid' ? 'Paid to' : 'Received from'} ${payment.vendorName})`,
+            vendorName: payment.vendorName,
             reference: payment.referenceNumber || '',
+            receiptPhoto: payment.receiptPhoto || '',
             user: req.user?._id,
             paidBy: 'Company'
         });
@@ -9590,6 +9708,8 @@ const updateVendorPayment = asyncHandler(async (req, res) => {
     }
     if (referenceNumber !== undefined) payment.referenceNumber = referenceNumber.trim();
     if (notes !== undefined) payment.notes = notes.trim();
+    if (req.file) payment.receiptPhoto = req.file.path;
+    else if (req.body.receiptPhoto !== undefined && req.body.receiptPhoto) payment.receiptPhoto = req.body.receiptPhoto;
 
     await payment.save();
 
@@ -9605,7 +9725,9 @@ const updateVendorPayment = asyncHandler(async (req, res) => {
             type: payment.paymentType === 'Paid' ? 'OUT' : 'IN',
             category: 'Vendor Settlement',
             description: `Outside Fleet Settlement (${payment.paymentType === 'Paid' ? 'Paid to' : 'Received from'} ${payment.vendorName})`,
+            vendorName: payment.vendorName,
             reference: payment.referenceNumber || '',
+            receiptPhoto: payment.receiptPhoto || '',
             user: req.user?._id,
             paidBy: 'Company'
         });

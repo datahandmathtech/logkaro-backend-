@@ -45,6 +45,7 @@ const recordFinancialTransaction = async ({
     bookingRef = null,
     bookingId = '',
     guestName = '',
+    vendorName = '',
     reference = '',
     receiptPhoto = '',
     user = null,
@@ -75,8 +76,9 @@ const recordFinancialTransaction = async ({
                 amount: numAmount,
                 category: category || `${sourceType} Expense`,
                 description,
+                vendorName: vendorName ? String(vendorName).trim() : '',
                 reference,
-                receiptPhoto,
+                receiptPhoto: receiptPhoto || '',
                 date: txDate,
                 driverRef,
                 driverName,
@@ -121,6 +123,7 @@ const recordFinancialTransaction = async ({
                     paymentMode: paymentMode || 'Bank Transfer',
                     reference,
                     description,
+                    vendorName: vendorName ? String(vendorName).trim() : '',
                     paymentScreenshot: receiptPhoto || '',
                     date: txDate,
                     bookingRef,
@@ -222,17 +225,37 @@ const removeFinancialTransaction = async ({
  * 3. Update Financial Transaction (Revert Old & Apply New)
  */
 const updateFinancialTransaction = async (params) => {
+    const nextParams = { ...params };
+    if ((!nextParams.receiptPhoto || !nextParams.vendorName) && nextParams.sourceId) {
+        const sidQuery = {
+            $or: [
+                { sourceId: nextParams.sourceId },
+                ...(mongoose.Types.ObjectId.isValid(nextParams.sourceId) ? [{ sourceId: new mongoose.Types.ObjectId(nextParams.sourceId) }] : [])
+            ]
+        };
+        const [prevBank, prevCash] = await Promise.all([
+            BankTransaction.findOne(sidQuery).select('paymentScreenshot vendorName').lean(),
+            CashTransaction.findOne(sidQuery).select('receiptPhoto vendorName').lean()
+        ]);
+        if (!nextParams.receiptPhoto) {
+            nextParams.receiptPhoto = prevBank?.paymentScreenshot || prevCash?.receiptPhoto || '';
+        }
+        if (!nextParams.vendorName) {
+            nextParams.vendorName = prevBank?.vendorName || prevCash?.vendorName || '';
+        }
+    }
+
     // 1. Revert and delete old transaction
     await removeFinancialTransaction({
-        sourceId: params.sourceId,
-        sourceType: params.sourceType,
-        companyId: params.companyId,
-        driverRef: params.driverRef,
-        category: params.category
+        sourceId: nextParams.sourceId,
+        sourceType: nextParams.sourceType,
+        companyId: nextParams.companyId,
+        driverRef: nextParams.driverRef,
+        category: nextParams.category
     });
 
     // 2. Record new transaction with updated values
-    return await recordFinancialTransaction(params);
+    return await recordFinancialTransaction(nextParams);
 };
 
 module.exports = {

@@ -395,7 +395,8 @@ const getClientLedger = asyncHandler(async (req, res) => {
 // @route   POST /api/clients/:id/payment
 // @access  Private/Admin
 const addPayment = asyncHandler(async (req, res) => {
-    const { amount, description, date, paymentMode, bankAccountId, reference } = req.body;
+    const { amount, description, date, paymentMode, bankAccountId, reference, paymentScreenshot, receiptPhoto } = req.body;
+    const uploadedPhoto = receiptPhoto || paymentScreenshot || '';
     const numAmount = Number(amount);
     
     const client = await Client.findById(req.params.id);
@@ -435,6 +436,7 @@ const addPayment = asyncHandler(async (req, res) => {
                     amount: numAmount,
                     category: 'Client Payment',
                     reference: reference || '',
+                    receiptPhoto: uploadedPhoto,
                     description: description || `Payment Received - ${client.agencyName || client.name}`,
                     clientRef: client._id,
                     guestName: client.agencyName || client.name,
@@ -470,6 +472,7 @@ const addPayment = asyncHandler(async (req, res) => {
                         category: 'Client Payment',
                         paymentMode: paymentMode || 'Bank Transfer / NEFT',
                         reference: reference || '',
+                        paymentScreenshot: uploadedPhoto,
                         description: description || `Payment Received - ${client.agencyName || client.name}`,
                         clientRef: client._id,
                         sourceId: entry._id,
@@ -668,6 +671,7 @@ const updateLedgerEntry = asyncHandler(async (req, res) => {
 
             const existingCashTx = await findLinkedFinancialTx({ Model: CashTransaction, entry, booking, oldAmount, oldBankName, oldDate });
             const existingBankTx = await findLinkedFinancialTx({ Model: BankTransaction, entry, booking, oldAmount, oldBankName, oldDate });
+            const preservedPhoto = req.body.paymentScreenshot || req.body.receiptPhoto || existingBankTx?.paymentScreenshot || existingCashTx?.receiptPhoto || '';
 
             if (isCashNow) {
                 // If switched from Bank -> Cash: remove old BankTransaction and revert its bank balance cleanly!
@@ -682,6 +686,8 @@ const updateLedgerEntry = asyncHandler(async (req, res) => {
                     existingCashTx.amount = newAmount;
                     if (date) existingCashTx.date = parsedDate;
                     if (reference !== undefined) existingCashTx.reference = reference;
+                    if (preservedPhoto && !existingCashTx.receiptPhoto) existingCashTx.receiptPhoto = preservedPhoto;
+                    else if (req.body.paymentScreenshot || req.body.receiptPhoto) existingCashTx.receiptPhoto = req.body.paymentScreenshot || req.body.receiptPhoto;
                     existingCashTx.sourceId = entry._id;
                     existingCashTx.sourceType = 'LedgerEntry';
                     await existingCashTx.save();
@@ -696,6 +702,7 @@ const updateLedgerEntry = asyncHandler(async (req, res) => {
                         amount: newAmount,
                         category: entry.type === 'Advance' ? 'Booking Advance' : 'Booking Payment',
                         reference: reference || '',
+                        receiptPhoto: preservedPhoto,
                         description: `${entry.type === 'Advance' ? 'Advance Payment' : 'Payment'} Received${booking?.clientName ? ` - ${booking.clientName}` : ''}`,
                         bookingRef: booking?._id || null,
                         leadRef: booking?.lead || (entry.type === 'Advance' ? entry.referenceId : null),
@@ -731,6 +738,8 @@ const updateLedgerEntry = asyncHandler(async (req, res) => {
                     if (bankAccountId) existingBankTx.bankAccount = bankAccountId;
                     if (paymentMode) existingBankTx.paymentMode = paymentMode;
                     if (reference !== undefined) existingBankTx.reference = reference;
+                    if (preservedPhoto && !existingBankTx.paymentScreenshot) existingBankTx.paymentScreenshot = preservedPhoto;
+                    else if (req.body.paymentScreenshot || req.body.receiptPhoto) existingBankTx.paymentScreenshot = req.body.paymentScreenshot || req.body.receiptPhoto;
                     existingBankTx.sourceId = entry._id;
                     existingBankTx.sourceType = 'LedgerEntry';
                     if (booking?._id && !existingBankTx.bookingRef) existingBankTx.bookingRef = booking._id;
@@ -755,6 +764,7 @@ const updateLedgerEntry = asyncHandler(async (req, res) => {
                             category: entry.type === 'Advance' ? 'Booking Advance' : 'Booking Payment',
                             paymentMode: paymentMode || oldPaymentMode || 'UPI / QR Code',
                             reference: reference || '',
+                            paymentScreenshot: preservedPhoto,
                             description: `${entry.type === 'Advance' ? 'Advance' : 'Payment'} Received${booking?.clientName ? ` - ${booking.clientName}` : ''}`,
                             bookingRef: booking?._id || null,
                             leadRef: booking?.lead || null,

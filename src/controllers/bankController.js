@@ -5,6 +5,7 @@ const BankTransaction = require('../models/BankTransaction');
 const Booking = require('../models/Booking');
 const Client = require('../models/Client');
 const LedgerEntry = require('../models/LedgerEntry');
+const { enrichTransactionsWithSources, findMatchingSourceIdsForSearch } = require('../utils/transactionEnricher');
 
 // @desc    Get all bank accounts for a company
 // @route   GET /api/banks/company/:companyId
@@ -119,11 +120,16 @@ const getBankTransactions = asyncHandler(async (req, res) => {
     }
 
     if (search) {
+        const escaped = String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const searchRegex = new RegExp(escaped, 'i');
+        const matchedSourceIds = await findMatchingSourceIdsForSearch(companyId, searchRegex);
         query.$or = [
             { description: { $regex: search, $options: 'i' } },
             { reference: { $regex: search, $options: 'i' } },
             { category: { $regex: search, $options: 'i' } },
-            { bankName: { $regex: search, $options: 'i' } }
+            { bankName: { $regex: search, $options: 'i' } },
+            { vendorName: { $regex: search, $options: 'i' } },
+            ...(matchedSourceIds.length > 0 ? [{ sourceId: { $in: matchedSourceIds } }] : [])
         ];
     }
 
@@ -170,6 +176,10 @@ const getBankTransactions = asyncHandler(async (req, res) => {
     }
 
     const overallBalance = accounts.reduce((acc, a) => acc + (a.currentBalance || 0), 0);
+    const enrichedTransactions = await enrichTransactionsWithSources(transactions, {
+        photoField: 'paymentScreenshot',
+        fallbackPhotoField: 'receiptPhoto'
+    });
 
     res.json({
         stats: {
@@ -178,7 +188,7 @@ const getBankTransactions = asyncHandler(async (req, res) => {
             periodBalance: totalIn - totalOut,
             currentBalance: overallBalance
         },
-        transactions
+        transactions: enrichedTransactions
     });
 });
 
@@ -186,7 +196,7 @@ const getBankTransactions = asyncHandler(async (req, res) => {
 // @route   POST /api/banks/transactions
 // @access  Private
 const addBankTransaction = asyncHandler(async (req, res) => {
-    const { company, bankAccountId, type, amount, category, paymentMode, reference, paymentScreenshot, description, date, bookingRef, clientId } = req.body;
+    const { company, bankAccountId, type, amount, category, paymentMode, reference, paymentScreenshot, description, vendorName, date, bookingRef, clientId } = req.body;
     
     if (!company || !bankAccountId || !type || !amount) {
         res.status(400);
@@ -235,6 +245,7 @@ const addBankTransaction = asyncHandler(async (req, res) => {
         reference: reference || '',
         paymentScreenshot: paymentScreenshot || '',
         description: description || (resolvedBooking ? `Mr. ${String(resolvedBooking.clientName || '').replace(/^Mr\.?\s*/i, '')}` : ''),
+        vendorName: vendorName ? String(vendorName).trim() : '',
         bookingRef: resolvedBooking ? resolvedBooking._id : null,
         clientRef: resolvedClientId || null,
         date: txDate,
@@ -294,7 +305,7 @@ const addBankTransaction = asyncHandler(async (req, res) => {
 // @route   PUT /api/banks/transactions/:id
 // @access  Private/Admin
 const updateBankTransaction = asyncHandler(async (req, res) => {
-    const { amount, date, description, category, paymentMode, reference } = req.body;
+    const { amount, date, description, category, paymentMode, reference, vendorName, paymentScreenshot } = req.body;
     
     const tx = await BankTransaction.findById(req.params.id);
     if (!tx) {
@@ -444,6 +455,8 @@ const updateBankTransaction = asyncHandler(async (req, res) => {
     tx.amount = newAmount;
     if (date) tx.date = parsedDate;
     if (description !== undefined) tx.description = description;
+    if (vendorName !== undefined) tx.vendorName = String(vendorName || '').trim();
+    if (paymentScreenshot !== undefined) tx.paymentScreenshot = paymentScreenshot;
     if (category !== undefined) tx.category = category;
     if (paymentMode !== undefined) tx.paymentMode = paymentMode;
     if (reference !== undefined) tx.reference = reference;

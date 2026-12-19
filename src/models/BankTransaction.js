@@ -44,6 +44,10 @@ const bankTransactionSchema = new mongoose.Schema({
         type: String,
         default: ''
     },
+    vendorName: {
+        type: String,
+        default: ''
+    },
     bookingRef: {
         type: mongoose.Schema.Types.ObjectId,
         ref: 'Booking',

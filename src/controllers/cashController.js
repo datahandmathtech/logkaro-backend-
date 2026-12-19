@@ -8,6 +8,7 @@ const Booking = require('../models/Booking');
 const Client = require('../models/Client');
 const LedgerEntry = require('../models/LedgerEntry');
 const { DateTime } = require('luxon');
+const { enrichTransactionsWithSources, findMatchingSourceIdsForSearch } = require('../utils/transactionEnricher');
 
 // @desc    Get all cash transactions with stats
 // @route   GET /api/cash/company/:companyId
@@ -38,13 +39,18 @@ const getCashTransactions = asyncHandler(async (req, res) => {
     }
 
     if (search) {
+        const escaped = String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const searchRegex = new RegExp(escaped, 'i');
+        const matchedSourceIds = await findMatchingSourceIdsForSearch(companyId, searchRegex);
         query.$or = [
             { description: { $regex: search, $options: 'i' } },
             { reference: { $regex: search, $options: 'i' } },
             { category: { $regex: search, $options: 'i' } },
             { guestName: { $regex: search, $options: 'i' } },
             { driverName: { $regex: search, $options: 'i' } },
-            { bankName: { $regex: search, $options: 'i' } }
+            { bankName: { $regex: search, $options: 'i' } },
+            { vendorName: { $regex: search, $options: 'i' } },
+            ...(matchedSourceIds.length > 0 ? [{ sourceId: { $in: matchedSourceIds } }] : [])
         ];
     }
 
@@ -136,6 +142,11 @@ const getCashTransactions = asyncHandler(async (req, res) => {
         }
     }
 
+    const enrichedTransactions = await enrichTransactionsWithSources(transactions, {
+        photoField: 'receiptPhoto',
+        fallbackPhotoField: 'paymentScreenshot'
+    });
+
     res.json({
         stats: {
             openingBalance,
@@ -145,7 +156,7 @@ const getCashTransactions = asyncHandler(async (req, res) => {
             closingBalance,
             currentBalance: cashBalance
         },
-        transactions
+        transactions: enrichedTransactions
     });
 });
 
@@ -154,7 +165,7 @@ const getCashTransactions = asyncHandler(async (req, res) => {
 // @access  Private
 const addCashTransaction = asyncHandler(async (req, res) => {
     const { 
-        company, type, amount, category, description, reference, 
+        company, type, amount, category, description, vendorName, reference, 
         receiptPhoto, date, bookingRef, clientId, guestName, driverRef, driverName 
     } = req.body;
 
@@ -199,6 +210,7 @@ const addCashTransaction = asyncHandler(async (req, res) => {
         amount: numAmount,
         category: category || (type === 'IN' ? 'General Cash IN' : 'General Cash OUT'),
         description: description || (resolvedBooking ? `Mr. ${String(resolvedBooking.clientName || '').replace(/^Mr\.?\s*/i, '')}` : ''),
+        vendorName: vendorName ? String(vendorName).trim() : '',
         reference: reference || '',
         receiptPhoto: receiptPhoto || '',
         date: txDate,
@@ -447,7 +459,7 @@ const updateCashTransaction = asyncHandler(async (req, res) => {
         throw new Error('Cash transaction not found');
     }
 
-    const { amount, type, description, category, reference, receiptPhoto, date, bookingRef, clientId, guestName, driverRef, driverName } = req.body;
+    const { amount, type, description, vendorName, category, reference, receiptPhoto, date, bookingRef, clientId, guestName, driverRef, driverName } = req.body;
     const oldAmount = tx.amount;
     const oldType = tx.type;
     const newType = type || oldType;
@@ -591,6 +603,7 @@ const updateCashTransaction = asyncHandler(async (req, res) => {
     }
 
     if (description !== undefined) tx.description = description;
+    if (vendorName !== undefined) tx.vendorName = String(vendorName || '').trim();
     if (category !== undefined) tx.category = category;
     if (reference !== undefined) tx.reference = reference;
     if (receiptPhoto !== undefined) tx.receiptPhoto = receiptPhoto;

@@ -51,6 +51,10 @@ const vendorPaymentSchema = new mongoose.Schema({
         trim: true,
         default: ''
     },
+    receiptPhoto: {
+        type: String,
+        default: ''
+    },
     createdBy: {
         type: mongoose.Schema.Types.ObjectId,
         ref: 'User'

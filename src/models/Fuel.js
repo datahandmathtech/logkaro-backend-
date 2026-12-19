@@ -46,6 +46,15 @@ const fuelSchema = new mongoose.Schema({
         enum: ['Cash', 'UPI', 'Bank Transfer', 'Credit Card', 'FASTag', 'Other', 'Others', 'Others / Personal', 'Office', 'Guest / Client'],
         default: 'Cash'
     },
+    bankAccount: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'BankAccount',
+        default: null
+    },
+    bankName: {
+        type: String,
+        default: ''
+    },
     paymentSource: {
         type: String,
         enum: ['Office', 'Guest / Client', 'Guest', 'Others', 'Other'],

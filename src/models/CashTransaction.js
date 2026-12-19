@@ -28,6 +28,10 @@ const cashTransactionSchema = new mongoose.Schema({
         type: String,
         default: ''
     },
+    vendorName: {
+        type: String,
+        default: ''
+    },
     reference: {
         type: String,
         default: ''
