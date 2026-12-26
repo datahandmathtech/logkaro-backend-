@@ -52,6 +52,10 @@ const companySchema = new mongoose.Schema({
         type: Number,
         default: 0
     },
+    customCashCategories: {
+        type: [String],
+        default: []
+    },
     // 🌟 Advanced Multi-Tenant Feature Configuration (Managed via SuperAdmin)
     businessModel: {
         type: String,

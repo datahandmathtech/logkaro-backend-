@@ -19,7 +19,8 @@ const BOOKING_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 // @route   GET /api/bookings/:companyId
 // @access  Private/AdminOrExecutive
 const getBookings = asyncHandler(async (req, res) => {
-    const { status, paymentStatus, search, startDate, endDate } = req.query;
+    const { status, paymentStatus, search, startDate, endDate, compact } = req.query;
+    const isCompact = compact === 'true' || compact === '1';
     const companyId = req.params.companyId;
     let query = { company: companyId };
 
@@ -81,18 +82,24 @@ const getBookings = asyncHandler(async (req, res) => {
         });
     }
 
-    const bookings = await Booking.find(query)
-        .populate('lead', 'leadId status totalAmount remarksHistory specialRemarks vehicleMatrix vehicleMatrices clientName mobileNumber')
-        .populate('client', 'name mobile balance')
-        .populate({
-            path: 'drsDuties',
-            populate: [
-                { path: 'driver', select: 'name mobile phone' },
-                { path: 'vehicle', select: 'carNumber model type' }
-            ]
-        })
-        .sort({ createdAt: -1 })
-        .lean();
+    const bookings = isCompact
+        ? await Booking.find(query)
+            .select('bookingId clientCode clientName guestName bookingStatus status client lead totalAmount packagePrice advancePaid balanceDue guestFuelFilled guestFuelAmount mobileNumber vehicleType travelStartDate travelEndDate paymentStatus createdAt')
+            .sort({ createdAt: -1 })
+            .lean()
+        : await Booking.find(query)
+            .populate('lead', 'leadId status totalAmount remarksHistory specialRemarks vehicleMatrix vehicleMatrices clientName mobileNumber')
+            .populate('client', 'name mobile balance')
+            .populate({
+                path: 'drsDuties',
+                select: 'date dayNo carType customCarNumber driver customDriverName driverMobile vehicle vendorName ownerName vendorPayout isOutsideCar status stayType outsideVehicleRef',
+                populate: [
+                    { path: 'driver', select: 'name mobile phone' },
+                    { path: 'vehicle', select: 'carNumber model type' }
+                ]
+            })
+            .sort({ createdAt: -1 })
+            .lean();
 
     // Pre-aggregate all payments and advances from LedgerEntry to ensure balanceDue and advancePaid match Ledger statements 100%
     const bkgIds = bookings.map(b => b._id).filter(Boolean);

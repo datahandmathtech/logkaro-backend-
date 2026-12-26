@@ -3,6 +3,13 @@ const Vehicle = require('../models/Vehicle');
 const DRSDuty = require('../models/DRSDuty');
 const Booking = require('../models/Booking');
 
+const invalidateOutsideCache = (companyId) => {
+    try {
+        const { clearOutsideWorkspaceCache } = require('./outsideFleetLedger');
+        clearOutsideWorkspaceCache(companyId, { resyncVendors: true });
+    } catch (_) {}
+};
+
 /**
  * Normalizes a plate number string to uppercase alphanumeric.
  */
@@ -226,6 +233,7 @@ async function syncOutsideCarFromDuty(duty, existingBooking = null) {
         } catch (_) {}
     }
 
+    invalidateOutsideCache(duty.company);
     return outVeh;
 }
 
@@ -361,6 +369,7 @@ async function syncFromVehicleUpdate(vehicleDoc) {
             });
         }
     }
+    invalidateOutsideCache(vehicleDoc.company);
 }
 
 /**
@@ -421,6 +430,7 @@ async function syncFromVehicleDelete(vehicleDoc) {
             }
         } catch (_) {}
     }
+    invalidateOutsideCache(vehicleDoc.company);
 }
 
 module.exports = {

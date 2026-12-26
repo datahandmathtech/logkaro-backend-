@@ -400,6 +400,45 @@ const syncVehicleOdometer = async (vehicleId) => {
     }
 };
 
+// Update vehicle odometer from a maintenance bill only if plausible against recent driver punch records
+const updateVehicleOdometerSafely = async (vehicleId, candidateKm) => {
+    const kmNum = Number(candidateKm);
+    if (!vehicleId || !Number.isFinite(kmNum) || kmNum <= 0) return;
+    try {
+        const vehicle = await Vehicle.findById(vehicleId);
+        if (!vehicle) return;
+
+        const latestAtt = await Attendance.findOne({ vehicle: vehicleId })
+            .sort({ date: -1, createdAt: -1 })
+            .select('punchIn.km punchOut.km')
+            .lean();
+        const attKm = Math.max(Number(latestAtt?.punchOut?.km) || 0, Number(latestAtt?.punchIn?.km) || 0);
+        const baselineKm = attKm > 0 ? Math.max(attKm, Number(vehicle.lastOdometer) || 0) : (Number(vehicle.lastOdometer) || 0);
+
+        if (attKm > 0 && kmNum > attKm + 10000) {
+            console.warn(`[MAINT_ODO_SKIP] Skipping outlier maintenance KM for ${vehicle.carNumber}: entered=${kmNum}, latestAttendance=${attKm}`);
+            return;
+        }
+        if (kmNum > (vehicle.lastOdometer || 0) && (baselineKm === 0 || kmNum <= baselineKm + 15000)) {
+            vehicle.lastOdometer = kmNum;
+            await vehicle.save();
+        }
+    } catch (error) {
+        console.error(`[SAFE_ODO] Error updating vehicle ${vehicleId}:`, error);
+    }
+};
+
+// Classify a Maintenance record into one or more dashboard reminder categories
+const classifyMaintenanceReminderTypes = (mType = '', mCat = '') => {
+    const types = [];
+    if (/regular\s*service/i.test(mType)) types.push('Regular Service');
+    if (/tyres\s*\/\s*wheels/i.test(mType) || /alignment\s*&\s*balancing/i.test(mCat) || /alignment\s*&\s*balancing/i.test(mType)) {
+        types.push('Alignment & Balancing');
+    }
+    if (/brake/i.test(mType) || /brake/i.test(mCat)) types.push('Brake Service');
+    return types;
+};
+
 // @desc    Get dashboard stats
 // @route   GET /api/admin/dashboard/:companyId
 // @access  Private/Admin
@@ -485,10 +524,27 @@ const getDashboardStats = asyncHandler(async (req, res) => {
                     company: companyObjectId,
                     $or: [
                         { nextServiceDate: { $lte: alertThreshold.toJSDate(), $gte: baseDate.minus({ days: 30 }).toJSDate() } },
-                        { nextServiceKm: { $gt: 0 } }
+                        { nextServiceKm: { $gt: 0 } },
+                        { maintenanceType: { $regex: /regular\s*service|tyres\s*\/\s*wheels|alignment|brake/i } },
+                        { category: { $regex: /alignment\s*&\s*balancing|brake/i } }
                     ]
-                }).populate('vehicle', 'carNumber lastOdometer').sort({ billDate: -1 }).lean(),
-                Event.find({ company: companyObjectId, status: { $in: ['Upcoming', 'Running'] }, date: { $gte: actualTodayIST.toJSDate(), $lte: actualTodayIST.plus({ days: 15 }).endOf('day').toJSDate() } }).lean()
+                })
+                    .select('vehicle maintenanceType category billDate createdAt currentKm nextServiceKm nextServiceDate')
+                    .populate('vehicle', 'carNumber lastOdometer')
+                    .sort({ billDate: -1, createdAt: -1 })
+                    .lean(),
+                Event.find({ company: companyObjectId, status: { $in: ['Upcoming', 'Running'] }, date: { $gte: actualTodayIST.toJSDate(), $lte: actualTodayIST.plus({ days: 15 }).endOf('day').toJSDate() } }).select('name date client').lean(),
+                Attendance.aggregate([
+                    { $match: { company: companyObjectId, vehicle: { $ne: null } } },
+                    { $sort: { date: -1, createdAt: -1 } },
+                    {
+                        $group: {
+                            _id: '$vehicle',
+                            lastInKm: { $first: '$punchIn.km' },
+                            lastOutKm: { $first: '$punchOut.km' }
+                        }
+                    }
+                ])
             ]),
             Promise.all([
                 Vehicle.aggregate([{ $match: { company: companyObjectId, fastagHistory: { $exists: true } } }, { $unwind: '$fastagHistory' }, { $match: { 'fastagHistory.date': { $gte: monthStart, $lte: monthEnd } } }, { $group: { _id: null, t: { $sum: '$fastagHistory.amount' } } }]),
@@ -525,19 +581,20 @@ const getDashboardStats = asyncHandler(async (req, res) => {
                 Fuel.find({ company: companyObjectId, date: { $gte: baseDate.toJSDate(), $lte: baseDate.endOf('day').toJSDate() } }).populate('vehicle', 'carNumber').lean(),
                 Advance.aggregate([{ $match: { company: companyObjectId, date: { $gte: baseDate.toJSDate(), $lte: baseDate.endOf('day').toJSDate() } } }, { $group: { _id: null, t: { $sum: '$amount' } } }]),
                 Advance.aggregate([{ $lookup: { from: 'users', localField: 'driver', foreignField: '_id', as: 'd' } }, { $unwind: '$d' }, { $match: { company: companyObjectId, 'd.isFreelancer': true, status: 'Pending' } }, { $group: { _id: null, t: { $sum: '$amount' }, c: { $sum: 1 } } }]),
-                Vehicle.aggregate([{ $match: { company: companyObjectId, fastagHistory: { $exists: true } } }, { $unwind: '$fastagHistory' }, { $match: { 'fastagHistory.date': { $gte: baseDate.toJSDate(), $lte: baseDate.endOf('day').toJSDate() } } }, { $group: { _id: null, t: { $sum: '$fastagHistory.amount' } } }])
+                Vehicle.aggregate([{ $match: { company: companyObjectId, fastagHistory: { $exists: true } } }, { $unwind: '$fastagHistory' }, { $match: { 'fastagHistory.date': { $gte: baseDate.toJSDate(), $lte: baseDate.endOf('day').toJSDate() } } }, { $group: { _id: null, t: { $sum: '$fastagHistory.amount' } } }]),
+                BorderTax.find({ company: companyObjectId, validTill: { $gte: todayIST } }).populate('vehicle', 'carNumber model').lean()
             ])
         ]);
 
         // MAP RESULTS
         const totalVehicles = basicCounts[0]?.total[0]?.c || 0;
         const totalInternalVehicles = basicCounts[0]?.internal[0]?.c || 0;
-        const [vExp, dExp, upcomingS, expiringServices, upcomingEvents] = alertData;
+        const [vExp, dExp, upcomingS, expiringServices, upcomingEvents, latestAttOdoRows] = alertData;
         const [fT, aD, mFuel, mPark, bTax, mMaintAgg, mSpecialPayAgg] = financialData;
         const [attToday, pendingApps, totalStaff, staffAttToday, reportedIss] = fleetStatus;
         const [outFacet, mAcc, yAcc] = outsideData;
         const [salReg, salFree, mAtt, allD, allV] = salaryData;
-        const [fToday, aToday, fAdvData, fTToday] = miscData;
+        const [fToday, aToday, fAdvData, fTToday, activeBorderTaxes] = miscData;
 
         const monthlyRegularSalaryTotal = salReg.reduce((s, x) => s + (x.totalEarned || 0), 0);
         const monthlyRegularAdvanceTotal = salReg.reduce((s, x) => s + (x.totalAdvances || 0), 0);
@@ -597,74 +654,81 @@ const getDashboardStats = asyncHandler(async (req, res) => {
             });
         });
 
+        const attOdoMap = new Map();
+        (latestAttOdoRows || []).forEach(r => {
+            if (!r?._id) return;
+            const km = Math.max(Number(r.lastOutKm) || 0, Number(r.lastInKm) || 0);
+            if (km > 0) attOdoMap.set(String(r._id), km);
+        });
+
+        const getEffectiveVehicleKm = (veh) => {
+            const storedKm = Number(veh?.lastOdometer) || 0;
+            const attKm = attOdoMap.get(String(veh?._id)) || 0;
+            // Guard against a single outlier entry poisoning stored lastOdometer ahead of real driver punch KM
+            if (attKm > 0 && (storedKm === 0 || storedKm > attKm + 3000)) {
+                return attKm;
+            }
+            return storedKm || attKm || 0;
+        };
+
         const maintenanceAlertsSet = new Set();
         expiringServices.forEach(s => {
             if (!s.vehicle) return;
 
-            // Determine the core reminder type based on the frontend logic
-            // (Reminders are given for Regular Service, Alignment & Balancing, and Brake Service)
-            let reminderType = null;
-            const mType = s.maintenanceType || '';
-            const mCat = s.category || '';
+            const matchedTypes = classifyMaintenanceReminderTypes(s.maintenanceType || '', s.category || '');
+            if (matchedTypes.length === 0) return;
 
-            if (mType.includes('Regular Service')) {
-                reminderType = 'Regular Service';
-            } else if (mType.includes('Tyres / Wheels') || mCat.includes('Alignment & Balancing') || mType.includes('Alignment & Balancing')) {
-                reminderType = 'Alignment & Balancing';
-            } else if (mType.includes('Brake') || mCat.includes('Brake')) {
-                reminderType = 'Brake Service';
-            }
+            const currentKm = getEffectiveVehicleKm(s.vehicle);
+            const primaryType = matchedTypes[0];
 
-            // Reminders trigger dashboard alerts for Regular Service, Alignment & Balancing, and Brake Service
-            if (!reminderType) return;
+            matchedTypes.forEach(reminderType => {
+                const alertKey = `${s.vehicle._id.toString()}_${reminderType}`;
 
-            const alertKey = `${s.vehicle._id.toString()}_${reminderType}`;
+                // Mark handled immediately even when the latest service omitted nextServiceKm/nextServiceDate,
+                // so stale reminders from older pre-service records never resurface.
+                if (maintenanceAlertsSet.has(alertKey)) return;
+                maintenanceAlertsSet.add(alertKey);
 
-            // Skip if we already processed a more recent record for this vehicle's specific service type
-            if (maintenanceAlertsSet.has(alertKey)) return;
-            maintenanceAlertsSet.add(alertKey);
+                // A single nextServiceKm/nextServiceDate belongs to the bill's primary service category
+                if (reminderType !== primaryType) return;
 
-            if (s.nextServiceDate) {
-                const serviceDate = DateTime.fromJSDate(s.nextServiceDate).setZone('Asia/Kolkata').startOf('day');
-                const diffDays = Math.ceil(serviceDate.diff(baseDate, 'days').days);
-                // Ignore if impossibly old (more than 1 year overdue)
-                if (diffDays <= 30 && diffDays > -365) {
-                    alerts.push({
-                        type: 'Service',
-                        identifier: s.vehicle.carNumber || 'N/A',
-                        documentType: `${reminderType} (Date)`,
-                        expiryDate: s.nextServiceDate,
-                        daysLeft: diffDays,
-                        status: diffDays < 0 ? 'Overdue' : 'Upcoming'
-                    });
+                if (s.nextServiceDate) {
+                    const serviceDate = DateTime.fromJSDate(s.nextServiceDate).setZone('Asia/Kolkata').startOf('day');
+                    const diffDays = Math.ceil(serviceDate.diff(baseDate, 'days').days);
+                    // Ignore if impossibly old (more than 1 year overdue)
+                    if (diffDays <= 30 && diffDays > -365) {
+                        alerts.push({
+                            type: 'Service',
+                            identifier: s.vehicle.carNumber || 'N/A',
+                            documentType: `${reminderType} (Date)`,
+                            expiryDate: s.nextServiceDate,
+                            daysLeft: diffDays,
+                            status: diffDays < 0 ? 'Overdue' : 'Upcoming'
+                        });
+                    }
                 }
-            }
 
-            if (s.nextServiceKm && s.nextServiceKm > 0) {
-                const currentKm = s.vehicle.lastOdometer || 0;
-                const kmRemaining = s.nextServiceKm - currentKm;
+                if (s.nextServiceKm && s.nextServiceKm > 0) {
+                    const kmRemaining = s.nextServiceKm - currentKm;
 
-                // Only alert if within threshold, and ignore if impossibly overdue (more than 50,000 KM)
-                if (kmRemaining <= 500 && kmRemaining > -50000) {
-                    alerts.push({
-                        type: 'Service',
-                        identifier: s.vehicle.carNumber,
-                        documentType: `${reminderType} - Repair Immediately`,
-                        expiryDate: null,
-                        daysLeft: kmRemaining,
-                        status: kmRemaining <= 0 ? 'Urgent: Overdue' : 'Repair Soon',
-                        currentKm
-                    });
+                    // Only alert if within threshold, and ignore if impossibly overdue (more than 50,000 KM)
+                    if (kmRemaining <= 500 && kmRemaining > -50000) {
+                        alerts.push({
+                            type: 'Service',
+                            identifier: s.vehicle.carNumber,
+                            documentType: `${reminderType} - Repair Immediately`,
+                            expiryDate: null,
+                            daysLeft: kmRemaining,
+                            status: kmRemaining <= 0 ? 'Urgent: Overdue' : 'Repair Soon',
+                            currentKm,
+                            targetKm: s.nextServiceKm
+                        });
+                    }
                 }
-            }
+            });
         });
         
         // Tire Air Check logic has been removed as per user request
-
-        const activeBorderTaxes = await BorderTax.find({
-            company: companyObjectId,
-            validTill: { $gte: todayIST }
-        }).populate('vehicle', 'carNumber model').lean();
 
         const finalResponse = {
             date: targetDate, totalVehicles, totalInternalVehicles,
@@ -825,15 +889,22 @@ const getAllDrivers = asyncHandler(async (req, res) => {
             driverQuery.driverType = { $ne: 'Bus' }; 
         }
 
-        // 1. Calculate Global Stats for the company
-        const allDrivers = await User.find(driverQuery).select('_id status isFreelancer').lean();
-        const allDriverIds = allDrivers.map(d => d._id);
+        // 1. Fetch global stats + attendance status in parallel (avoid serial round-trips & duplicate User queries when unpaginated)
+        const baseAttCompany = req.tenantFilter.company;
         const todayStr = new Date().toLocaleDateString('en-CA');
 
-        const [activeAt, completedToday] = await Promise.all([
-            Attendance.find({ driver: { $in: allDriverIds }, status: 'incomplete' }).populate('vehicle', 'carNumber model').select('driver vehicle').lean(),
-            Attendance.find({ driver: { $in: allDriverIds }, status: 'completed', date: todayStr }).select('driver').lean()
+        const [driversOrSlim, activeAtAll, completedTodayAll] = await Promise.all([
+            !usePagination
+                ? User.find(driverQuery).select('-password').populate('assignedVehicle', 'carNumber model').sort({ createdAt: -1 }).lean()
+                : User.find(driverQuery).select('_id status isFreelancer').lean(),
+            Attendance.find({ company: baseAttCompany, status: 'incomplete' }).populate('vehicle', 'carNumber model').select('driver vehicle').lean(),
+            Attendance.find({ company: baseAttCompany, status: 'completed', date: todayStr }).select('driver').lean()
         ]);
+
+        const allDrivers = driversOrSlim;
+        const allDriverIdSet = new Set(allDrivers.map(d => String(d._id)));
+        const activeAt = activeAtAll.filter(a => a.driver && allDriverIdSet.has(String(a.driver)));
+        const completedToday = completedTodayAll.filter(a => a.driver && allDriverIdSet.has(String(a.driver)));
 
         const activeAtSet = new Set(activeAt.map(a => a.driver?.toString()));
         const completedAtSet = new Set(completedToday.map(a => a.driver?.toString()));
@@ -847,11 +918,9 @@ const getAllDrivers = asyncHandler(async (req, res) => {
         };
 
         const fetchDriversList = async (q, paginated = true) => {
-            let mongoQuery = User.find(q).populate('assignedVehicle', 'carNumber model');
-            if (paginated) {
-                mongoQuery = mongoQuery.limit(pageSize).skip(pageSize * (page - 1));
-            }
-            let drivers = await mongoQuery.sort({ createdAt: -1 }).lean();
+            let drivers = !paginated
+                ? driversOrSlim.slice()
+                : await User.find(q).select('-password').populate('assignedVehicle', 'carNumber model').limit(pageSize).skip(pageSize * (page - 1)).sort({ createdAt: -1 }).lean();
 
             // Apply 30-day freelancer filter ONLY if includeAll is not true
             if (req.query.includeAll !== 'true') {
@@ -885,30 +954,28 @@ const getAllDrivers = asyncHandler(async (req, res) => {
                         : new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
                     const targetDateStr = req.query.toDate || todayStr;
 
-                    // 1. Find drivers who have attendance on this vehicle (today or on target date, active or completed)
-                    const vehicleAttendances = await Attendance.find({
-                        driver: { $in: driverIds },
-                        vehicle: req.query.exactVehicleId,
-                        $or: [
-                            { date: targetDateStr },
-                            { 'punchIn.time': { $gte: startOfDay, $lte: endOfDay } },
-                            { status: 'incomplete' }
-                        ]
-                    }).select('driver status').lean();
+                    // 1-3. Run vehicle attendance, vehicle currentDriver & assignedDrivers queries concurrently
+                    const [vehicleAttendances, vehicleDoc, assignedDrivers] = await Promise.all([
+                        Attendance.find({
+                            driver: { $in: driverIds },
+                            vehicle: req.query.exactVehicleId,
+                            $or: [
+                                { date: targetDateStr },
+                                { 'punchIn.time': { $gte: startOfDay, $lte: endOfDay } },
+                                { status: 'incomplete' }
+                            ]
+                        }).select('driver status').lean(),
+                        Vehicle.findById(req.query.exactVehicleId).select('currentDriver').lean(),
+                        User.find({
+                            _id: { $in: driverIds },
+                            assignedVehicle: req.query.exactVehicleId
+                        }).select('_id').lean()
+                    ]);
 
                     const vehicleDriverIds = new Set(vehicleAttendances.map(a => a.driver?.toString()).filter(Boolean));
-
-                    // 2. Also check if vehicle has currentDriver (e.g. assigned on punch-in)
-                    const vehicleDoc = await Vehicle.findById(req.query.exactVehicleId).select('currentDriver').lean();
                     if (vehicleDoc?.currentDriver) {
                         vehicleDriverIds.add(vehicleDoc.currentDriver.toString());
                     }
-
-                    // 3. Also check drivers whose assignedVehicle is this vehicle
-                    const assignedDrivers = await User.find({
-                        _id: { $in: driverIds },
-                        assignedVehicle: req.query.exactVehicleId
-                    }).select('_id').lean();
                     assignedDrivers.forEach(d => vehicleDriverIds.add(d._id.toString()));
 
                     // If drivers were matched specifically for this vehicle, restrict to them
@@ -1107,15 +1174,20 @@ const getAllVehicles = asyncHandler(async (req, res) => {
 
     if (!usePagination) {
         const normalizePlate = (str) => String(str || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-        let vehicles = await fetchVehiclesAndSync(query);
+        const [initialVehicles, fleetVehs] = type === 'outside'
+            ? await Promise.all([
+                fetchVehiclesAndSync(query),
+                Vehicle.find({
+                    $or: [
+                        { company: new mongoose.Types.ObjectId(companyId) },
+                        { company: companyId }
+                    ],
+                    isOutsideCar: { $ne: true }
+                }).select('carNumber').lean()
+            ])
+            : [await fetchVehiclesAndSync(query), []];
+        let vehicles = initialVehicles;
         if (type === 'outside') {
-            const fleetVehs = await Vehicle.find({
-                $or: [
-                    { company: new mongoose.Types.ObjectId(companyId) },
-                    { company: companyId }
-                ],
-                isOutsideCar: { $ne: true }
-            }).select('carNumber').lean();
             const fleetNormSet = new Set(fleetVehs.map(fv => normalizePlate(fv.carNumber)).filter(Boolean));
 
             // Self-heal missing non-event outside vehicles from active Bookings if wiped
@@ -1646,6 +1718,9 @@ const deleteVehicle = asyncHandler(async (req, res) => {
     const vehicle = await Vehicle.findById(req.params.id);
 
     if (vehicle) {
+        if (vehicle.billRef) {
+            return res.status(400).json({ message: 'Cannot delete a duty already linked to a Final Vendor Bill.' });
+        }
         // Clear driver assignment
         if (vehicle.currentDriver) {
             await User.findByIdAndUpdate(vehicle.currentDriver, { assignedVehicle: null });
@@ -1869,11 +1944,134 @@ const getDailyReports = asyncHandler(async (req, res) => {
         ...dateQuery
     };
 
-    // 1. Fetch Attendance Reports ( Staff + Freelancers)
-    const rawAttendanceRaw = await Attendance.find(query)
-        .populate('driver', 'name mobile isFreelancer salary dailyWage overtime driverType')
-        .populate('vehicle', 'carNumber model isOutsideCar carType dutyAmount fastagNumber fastagBalance')
-        .lean();
+    const companyMatch = {
+        $or: [
+            { company: new mongoose.Types.ObjectId(companyId) },
+            { company: companyId }
+        ]
+    };
+
+    const outsideVehicleQuery = date
+        ? { ...companyMatch, isOutsideCar: true, carNumber: { $regex: `#${date}(#|$)` } }
+        : { ...companyMatch, isOutsideCar: true };
+
+    const fuelQueryForAttendance = { ...companyMatch };
+    const fuelQuery = { ...companyMatch };
+    if (startDate && endDate) {
+        fuelQueryForAttendance.date = { $gte: startDate, $lte: endDate };
+        fuelQuery.date = { $gte: startDate, $lte: endDate };
+    } else if (date) {
+        fuelQueryForAttendance.date = {
+            $gte: DateTime.fromISO(`${date}`, { zone: 'Asia/Kolkata' }).startOf('day').toJSDate(),
+            $lte: DateTime.fromISO(`${date}`, { zone: 'Asia/Kolkata' }).endOf('day').toJSDate()
+        };
+    }
+
+    const parkingQueryForAttendance = { ...companyMatch, serviceType: { $ne: 'car_service' } };
+    const parkingQuery = { ...companyMatch };
+    if (startDate && endDate) {
+        parkingQueryForAttendance.date = { $gte: startDate, $lte: endDate };
+        parkingQuery.date = { $gte: startDate, $lte: endDate };
+    } else if (date) {
+        parkingQueryForAttendance.date = {
+            $gte: DateTime.fromISO(`${date}`, { zone: 'Asia/Kolkata' }).startOf('day').toJSDate(),
+            $lte: DateTime.fromISO(`${date}`, { zone: 'Asia/Kolkata' }).endOf('day').toJSDate()
+        };
+    }
+
+    const borderTaxQuery = { ...companyMatch };
+    if (from && to) borderTaxQuery.date = { $gte: from, $lte: to };
+    else if (date) borderTaxQuery.date = date;
+
+    const maintenanceQuery = { ...companyMatch };
+    if (startDate && endDate) maintenanceQuery.billDate = { $gte: startDate, $lte: endDate };
+
+    const advancesQuery = {
+        ...companyMatch,
+        remark: { $not: /Auto Generated|Daily Salary|Manual Duty Salary|Freelancer Daily Salary/ }
+    };
+    if (startDate && endDate) advancesQuery.date = { $gte: startDate, $lte: endDate };
+
+    const accidentQuery = { ...companyMatch };
+    if (startDate && endDate) accidentQuery.date = { $gte: startDate, $lte: endDate };
+
+    const sameRangeFuelAndParking = Boolean(startDate && endDate);
+
+    // Fetch all independent Log Book collections concurrently in ONE parallel batch with .lean()
+    const [
+        rawAttendanceRaw,
+        allOutsideOrMatched,
+        fuel,
+        extraFuelForAtt,
+        parking,
+        extraParkingForAtt,
+        fastagRecharges,
+        borderTax,
+        maintenance,
+        advances,
+        accidentLogs
+    ] = await Promise.all([
+        Attendance.find(query)
+            .populate('driver', 'name mobile isFreelancer salary dailyWage overtime driverType')
+            .populate('vehicle', 'carNumber model isOutsideCar carType dutyAmount fastagNumber fastagBalance')
+            .lean(),
+        (date || (from && to))
+            ? Vehicle.find(outsideVehicleQuery).lean()
+            : Promise.resolve([]),
+        Fuel.find(fuelQuery)
+            .populate('vehicle', 'carNumber')
+            .sort({ date: -1 })
+            .lean(),
+        sameRangeFuelAndParking
+            ? Promise.resolve(null)
+            : Fuel.find(fuelQueryForAttendance).populate('vehicle', 'carNumber').lean(),
+        Parking.find(parkingQuery)
+            .populate('vehicle', 'carNumber model')
+            .sort({ date: -1 })
+            .lean(),
+        sameRangeFuelAndParking
+            ? Promise.resolve(null)
+            : Parking.find(parkingQueryForAttendance).lean(),
+        (startDate && endDate)
+            ? Vehicle.aggregate([
+                { $match: companyMatch },
+                { $unwind: '$fastagHistory' },
+                { $match: { 'fastagHistory.date': { $gte: startDate, $lte: endDate } } },
+                {
+                    $project: {
+                        _id: '$fastagHistory._id',
+                        vehicleId: '$_id',
+                        carNumber: 1,
+                        vehicle: { carNumber: '$carNumber', _id: '$_id' },
+                        date: '$fastagHistory.date',
+                        amount: '$fastagHistory.amount',
+                        method: '$fastagHistory.method',
+                        remarks: '$fastagHistory.remarks',
+                        driver: { name: 'System / Fastag' }
+                    }
+                },
+                { $sort: { date: -1 } }
+            ])
+            : Promise.resolve([]),
+        BorderTax.find(borderTaxQuery)
+            .populate('vehicle', 'carNumber model')
+            .populate('driver', 'name mobile')
+            .sort({ date: -1 })
+            .lean(),
+        Maintenance.find(maintenanceQuery)
+            .populate('vehicle', 'carNumber model')
+            .sort({ billDate: -1 })
+            .lean(),
+        Advance.find(advancesQuery)
+            .populate('driver', 'name mobile')
+            .sort({ date: -1 })
+            .lean(),
+        AccidentLog.find(accidentQuery)
+            .populate('vehicle', 'carNumber model')
+            .populate('driver', 'name mobile')
+            .sort({ date: -1 })
+            .lean()
+    ]);
 
     // Sort ASC by date then punchIn time so the FIRST duty of the day is processed first for wage dedup
     const rawAttendance = rawAttendanceRaw.slice().sort((a, b) => {
@@ -1887,42 +2085,20 @@ const getDailyReports = asyncHandler(async (req, res) => {
     const enrichedAttendanceBasic = rawAttendance.map(a => ({
         ...a,
         isFreelancer: a.isFreelancer || a.driver?.isFreelancer || false,
-        isOutsideCar: a.vehicle?.isOutsideCar || false, // Pass this to UI
+        isOutsideCar: a.vehicle?.isOutsideCar || false,
         entryType: 'attendance'
     }));
 
-    // 2. Fetch Outside Cars (Freelancer vehicles logged as vehicles)
-    // We filter by date using the #date tag in carNumber
-    const dateFilter = date || (from && to ? { $gte: from, $lte: to } : null);
-
-    let outsideVehicles = [];
-    if (date) {
-        outsideVehicles = await Vehicle.find({
-            $or: [
-                { company: new mongoose.Types.ObjectId(companyId) },
-                { company: companyId }
-            ],
-            isOutsideCar: true,
-            carNumber: { $regex: `#${date}(#|$)` }
-        });
-    } else if (from && to) {
-        // For range, we might need a more complex regex or multiple queries
-        // Simplest: fetch all outside cars of company and filter in memory
-        const allOutside = await Vehicle.find({
-            $or: [
-                { company: new mongoose.Types.ObjectId(companyId) },
-                { company: companyId }
-            ],
-            isOutsideCar: true
-        });
-        outsideVehicles = allOutside.filter(v => {
+    // Outside Vehicles mapped to attendance structure for Excel/UI
+    let outsideVehicles = allOutsideOrMatched;
+    if (!date && from && to) {
+        outsideVehicles = allOutsideOrMatched.filter(v => {
             const parts = v.carNumber?.split('#');
             const d = parts ? parts[1] : null;
             return d >= from && d <= to;
         });
     }
 
-    // Wrap outside vehicles to match attendance structure for Excel/UI
     const mappedOutside = outsideVehicles.map(v => ({
         _id: v._id,
         date: v.carNumber?.split('#')[1],
@@ -1938,39 +2114,20 @@ const getDailyReports = asyncHandler(async (req, res) => {
         entryType: 'voucher'
     }));
 
-    // 1b. Build vehicle->date fuel map from Fuel collection (covers admin-entered & company driver fuels)
-    const fuelQueryForAttendance = {
-        $or: [
-            { company: new mongoose.Types.ObjectId(companyId) },
-            { company: companyId }
-        ]
-    };
-    if (startDate && endDate) {
-        fuelQueryForAttendance.date = { $gte: startDate, $lte: endDate };
-    } else if (date) {
-        fuelQueryForAttendance.date = { $gte: DateTime.fromISO(`${date}`, { zone: 'Asia/Kolkata' }).startOf('day').toJSDate(), $lte: DateTime.fromISO(`${date}`, { zone: 'Asia/Kolkata' }).endOf('day').toJSDate() };
-    }
-    const allFuelForAttendance = await Fuel.find(fuelQueryForAttendance).populate('vehicle', 'carNumber').lean();
+    const allFuelForAttendance = sameRangeFuelAndParking ? fuel : (extraFuelForAtt || []);
+    const allParkingForAttendance = sameRangeFuelAndParking
+        ? parking.filter(p => p.serviceType !== 'car_service')
+        : (extraParkingForAtt || []);
 
-    // 1c. Build vehicle->date parking map from Parking collection
-    const parkingQueryForAttendance = {
-        $or: [
-            { company: new mongoose.Types.ObjectId(companyId) },
-            { company: companyId }
-        ]
-    };
-    if (startDate && endDate) {
-        parkingQueryForAttendance.date = { $gte: startDate, $lte: endDate };
-    } else if (date) {
-        parkingQueryForAttendance.date = { $gte: DateTime.fromISO(`${date}`, { zone: 'Asia/Kolkata' }).startOf('day').toJSDate(), $lte: DateTime.fromISO(`${date}`, { zone: 'Asia/Kolkata' }).endOf('day').toJSDate() };
-    }
-    const allParkingForAttendance = await Parking.find({
-        ...parkingQueryForAttendance,
-        // Exclude car services (wash/puncture) from the general parking total in Attendance records
-        serviceType: { $ne: 'car_service' }
-    }).lean();
+    // O(N) lookup maps for fuel, parking, and competitor duty detection
+    const dutiesCountByVehicleDate = new Map();
+    enrichedAttendanceBasic.forEach(a => {
+        const vId = String(a.vehicle?._id || a.vehicle || '');
+        const attDate = a.date instanceof Date ? a.date.toISOString().split('T')[0] : String(a.date);
+        const key = `${vId}_${attDate}`;
+        dutiesCountByVehicleDate.set(key, (dutiesCountByVehicleDate.get(key) || 0) + 1);
+    });
 
-    // OPTIMIZED: Use Maps for O(1) lookups instead of .filter in a loop
     const fuelByAttId = new Map();
     const fuelByVehicleDate = new Map();
     allFuelForAttendance.forEach(f => {
@@ -1979,7 +2136,6 @@ const getDailyReports = asyncHandler(async (req, res) => {
             if (!fuelByAttId.has(attId)) fuelByAttId.set(attId, []);
             fuelByAttId.get(attId).push(f);
         } else {
-            // ONLY use vehicle+date fallback if NOT already explicitly linked to an attendance
             const fDateStr = f.date instanceof Date ? f.date.toISOString().split('T')[0] : String(f.date).split('T')[0];
             const vId = String(f.vehicle?._id || f.vehicle || '');
             const key = `${vId}_${fDateStr}`;
@@ -1996,7 +2152,6 @@ const getDailyReports = asyncHandler(async (req, res) => {
             if (!parkingByAttId.has(attId)) parkingByAttId.set(attId, []);
             parkingByAttId.get(attId).push(p);
         } else {
-            // ONLY use vehicle+date fallback if NOT already explicitly linked to an attendance
             const pDateStr = p.date instanceof Date ? p.date.toISOString().split('T')[0] : String(p.date).split('T')[0];
             const vId = String(p.vehicle?._id || p.vehicle || '');
             const key = `${vId}_${pDateStr}`;
@@ -2011,58 +2166,39 @@ const getDailyReports = asyncHandler(async (req, res) => {
         const vId = String(a.vehicle?._id || a.vehicle || '');
         const attDate = a.date instanceof Date ? a.date.toISOString().split('T')[0] : String(a.date);
         const vKey = `${vId}_${attDate}`;
+        const hasCompetitors = (dutiesCountByVehicleDate.get(vKey) || 0) > 1;
 
         let matchedFuels = fuelByAttId.get(attendanceId) || [];
 
-        // If not explicitly linked, try the vehicle/date fallback BUT filter by driver name or odometer if possible
         if (matchedFuels.length === 0) {
             const fallbackFuels = fuelByVehicleDate.get(vKey) || [];
             matchedFuels = fallbackFuels.filter(f => {
-                // Determine if there are multiple duties for this vehicle today
-                // If only one duty exists, we can be more lenient with signals
-                const competitorDuties = enrichedAttendanceBasic.filter(other =>
-                    String(other.vehicle?._id || other.vehicle || '') === vId &&
-                    (other.date instanceof Date ? other.date.toISOString().split('T')[0] : String(other.date)) === attDate &&
-                    String(other._id) !== attendanceId
-                );
-                const hasCompetitors = competitorDuties.length > 0;
-
-                // 1. Match by driver name string (stored in fuel record)
                 if (f.driver && a.driver?.name) {
                     const fName = String(f.driver).toLowerCase();
                     const aName = String(a.driver.name).toLowerCase();
                     const isNameMatch = fName.includes(aName) || aName.includes(fName) || fName.split(' ')[0] === aName.split(' ')[0];
                     if (isNameMatch) return true;
-                    // If name is provided and doesn't match, definitely not this driver
                     return false;
                 }
 
-                // 2. Match by Odometer range
                 if (f.odometer && a.punchIn?.km && a.punchOut?.km) {
                     const fKm = Number(f.odometer);
                     const inKm = Number(a.punchIn.km);
                     const outKm = Number(a.punchOut.km);
-                    // Match if within range with a small buffer (5km)
                     const isInRange = fKm >= (inKm - 5) && fKm <= (outKm + 5);
                     if (isInRange) return true;
-                    // If odo is definitely outside this duty's range, definitely not this duty
                     if (fKm > 0) return false;
                 }
 
-                // 3. Match by Time if timestamped
                 if (f.date && a.punchIn?.time && a.punchOut?.time) {
                     const fTime = new Date(f.date).getTime();
                     const inTime = new Date(a.punchIn.time).getTime();
                     const outTime = new Date(a.punchOut.time).getTime();
-                    // Match if within duty time +/- 1 hour
                     const isInTime = fTime >= (inTime - 3600000) && fTime <= (outTime + 3600000);
                     if (isInTime) return true;
-                    // If time is provided and definitely outside, reject
                     return false;
                 }
 
-                // If we reach here, we have no strong signals (no specific name, odo, or time in either fuel or attendance)
-                // If there's another driver today, don't risk duplicating - only show if there's no better candidate
                 return !hasCompetitors;
             });
         }
@@ -2073,13 +2209,6 @@ const getDailyReports = asyncHandler(async (req, res) => {
         if (matchedParking.length === 0) {
             const fallbackParking = parkingByVehicleDate.get(vKey) || [];
             matchedParking = fallbackParking.filter(p => {
-                const competitorDuties = enrichedAttendanceBasic.filter(other =>
-                    String(other.vehicle?._id || other.vehicle || '') === vId &&
-                    (other.date instanceof Date ? other.date.toISOString().split('T')[0] : String(other.date)) === attDate &&
-                    String(other._id) !== attendanceId
-                );
-                const hasCompetitors = competitorDuties.length > 0;
-
                 if (p.driver && a.driver?.name) {
                     const pName = String(p.driver).toLowerCase();
                     const aName = String(a.driver.name).toLowerCase();
@@ -2088,7 +2217,6 @@ const getDailyReports = asyncHandler(async (req, res) => {
                     return false;
                 }
 
-                // Parking usually has a date/time
                 if (p.date && a.punchIn?.time && a.punchOut?.time) {
                     const pTime = new Date(p.date).getTime();
                     const inTime = new Date(a.punchIn.time).getTime();
@@ -2110,20 +2238,17 @@ const getDailyReports = asyncHandler(async (req, res) => {
         const existingParking = Number(a.punchOut?.tollParkingAmount) || 0;
         const totalParking = parkingFromCollection > 0 ? parkingFromCollection : existingParking;
 
-        // Calculate Average for this specific duty if KM and Fuel Qty exist
         let dutyAverage = 0;
         if (totalFuelQty > 0 && a.punchIn?.km && a.punchOut?.km) {
             const dist = Number(a.punchOut.km) - Number(a.punchIn.km);
             if (dist > 0) dutyAverage = Number((dist / totalFuelQty).toFixed(2));
         }
 
-        // Ensure wage is only added ONCE per driver per day (first duty gets wage, subsequent duties get 0)
         const driverId = a.driver?._id?.toString() || a.driver?.toString() || 'unk';
         const wageKey = `${driverId}_${attDate}`;
         let finalDailyWage = 0;
 
         if (!seenWageEntries.has(wageKey)) {
-            // Mark this driver+date as seen UNCONDITIONALLY so second duty NEVER gets wage
             seenWageEntries.add(wageKey);
             finalDailyWage = Number(a.dailyWage) || 0;
             if (!finalDailyWage && a.driver) {
@@ -2135,13 +2260,11 @@ const getDailyReports = asyncHandler(async (req, res) => {
             }
         }
 
-        // OVERTIME CALCULATION
         let otAmount = 0;
         let otHours = 0;
         if (a.driver?.overtime?.enabled && a.punchIn?.time && a.punchOut?.time) {
             const pIn = new Date(a.punchIn.time);
             const pOut = new Date(a.punchOut.time);
-            // Duration in milliseconds
             const durationMs = pOut.getTime() - pIn.getTime();
             const hours = durationMs / (1000 * 60 * 60);
 
@@ -2174,144 +2297,10 @@ const getDailyReports = asyncHandler(async (req, res) => {
     const finalReports = [...enrichedAttendance, ...mappedOutside].sort((a, b) => {
         const dateCmp = b.date.localeCompare(a.date);
         if (dateCmp !== 0) return dateCmp;
-        // Same date: sort by punchIn time descending (latest punch-in shown first)
         const aTime = a.punchIn?.time ? new Date(a.punchIn.time).getTime() : 0;
         const bTime = b.punchIn?.time ? new Date(b.punchIn.time).getTime() : 0;
         return bTime - aTime;
     });
-
-    // 2. Fetch Fastag Recharges
-    let fastagRecharges = [];
-    if (startDate && endDate) {
-        fastagRecharges = await Vehicle.aggregate([
-            {
-                $match: {
-                    $or: [
-                        { company: new mongoose.Types.ObjectId(companyId) },
-                        { company: companyId }
-                    ]
-                }
-            },
-            { $unwind: '$fastagHistory' },
-            {
-                $match: {
-                    'fastagHistory.date': {
-                        $gte: startDate,
-                        $lte: endDate
-                    }
-                }
-            },
-            {
-                $project: {
-                    _id: '$fastagHistory._id',
-                    vehicleId: '$_id',
-                    carNumber: 1,
-                    vehicle: { carNumber: '$carNumber', _id: '$_id' },
-                    date: '$fastagHistory.date',
-                    amount: '$fastagHistory.amount',
-                    method: '$fastagHistory.method',
-                    remarks: '$fastagHistory.remarks',
-                    driver: { name: 'System / Fastag' }
-                }
-            },
-            { $sort: { date: -1 } }
-        ]);
-    }
-
-    // 3. Fetch Border Tax
-    const borderTaxQuery = {
-        $or: [
-            { company: new mongoose.Types.ObjectId(companyId) },
-            { company: companyId }
-        ]
-    };
-    if (from && to) {
-        borderTaxQuery.date = { $gte: from, $lte: to };
-    } else if (date) {
-        borderTaxQuery.date = date;
-    }
-
-    const borderTax = await BorderTax.find(borderTaxQuery)
-        .populate('vehicle', 'carNumber model')
-        .populate('driver', 'name mobile')
-        .sort({ date: -1 });
-
-    // 4. Fetch Fuel Entries (using Date objects)
-    const fuelQuery = {
-        $or: [
-            { company: new mongoose.Types.ObjectId(companyId) },
-            { company: companyId }
-        ]
-    };
-    if (startDate && endDate) {
-        fuelQuery.date = { $gte: startDate, $lte: endDate };
-    }
-    const fuel = await Fuel.find(fuelQuery)
-        .populate('vehicle', 'carNumber')
-        .sort({ date: -1 });
-
-    // 5. Fetch Maintenance Records (Exclude Driver Services like Wash/Puncture)
-    const maintenanceQuery = {
-        $or: [
-            { company: new mongoose.Types.ObjectId(companyId) },
-            { company: companyId }
-        ]
-    };
-    if (startDate && endDate) {
-        maintenanceQuery.billDate = { $gte: startDate, $lte: endDate };
-    }
-
-    const maintenance = await Maintenance.find(maintenanceQuery)
-        .populate('vehicle', 'carNumber model')
-        .sort({ billDate: -1 });
-
-    // 6. Fetch Advances
-    const advancesQuery = {
-        $or: [
-            { company: new mongoose.Types.ObjectId(companyId) },
-            { company: companyId }
-        ]
-    };
-    if (startDate && endDate) {
-        advancesQuery.date = { $gte: startDate, $lte: endDate };
-    }
-    // Exclude Auto-Generated Salary entries
-    advancesQuery.remark = { $not: /Auto Generated|Daily Salary|Manual Duty Salary|Freelancer Daily Salary/ };
-
-    const advances = await Advance.find(advancesQuery)
-        .populate('driver', 'name mobile')
-        .sort({ date: -1 });
-
-    // 7. Fetch All Parking Records (Including Car Services)
-    const parkingQuery = {
-        $or: [
-            { company: new mongoose.Types.ObjectId(companyId) },
-            { company: companyId }
-        ]
-    };
-    if (startDate && endDate) {
-        parkingQuery.date = { $gte: startDate, $lte: endDate };
-    }
-    const parking = await Parking.find(parkingQuery)
-        .populate('vehicle', 'carNumber model')
-        .sort({ date: -1 });
-
-    // 8. Fetch Accident Logs
-    const accidentQuery = {
-        $or: [
-            { company: new mongoose.Types.ObjectId(companyId) },
-            { company: companyId }
-        ]
-    };
-    if (startDate && endDate) {
-        accidentQuery.date = { $gte: startDate, $lte: endDate };
-    }
-    const accidentLogs = await AccidentLog.find(accidentQuery)
-        .populate('vehicle', 'carNumber model')
-        .populate('driver', 'name mobile')
-        .sort({ date: -1 });
-
-
 
     const finalResponse = {
         attendance: finalReports,
@@ -3630,13 +3619,9 @@ const addMaintenanceRecord = asyncHandler(async (req, res) => {
         }
     }
 
-    // Update vehicle lastOdometer if currentKm provided is higher
+    // Update vehicle lastOdometer safely (reject obvious multi-10k typo spikes)
     if (currentKm) {
-        const vehicle = await Vehicle.findById(vehicleId);
-        if (vehicle && Number(currentKm) > (vehicle.lastOdometer || 0)) {
-            vehicle.lastOdometer = Number(currentKm);
-            await vehicle.save();
-        }
+        await updateVehicleOdometerSafely(vehicleId, currentKm);
     }
 
     // Clear dashboard cache on mutation
@@ -3731,14 +3716,21 @@ const getMaintenanceRecords = asyncHandler(async (req, res) => {
             .populate('bankAccount', 'accountName bankName accountNumber')
             .sort({ billDate: -1 })
             .lean(),
-        Parking.find(parkingQuery)
-            .populate('vehicle', 'carNumber model')
-            .populate('driverId', 'name')
-            .sort({ date: -1 }),
-        Attendance.find(attendanceQuery)
-            .populate('vehicle', 'carNumber model')
-            .populate('driver', 'name')
-            .sort({ createdAt: -1 })
+        requestType === 'driver_services'
+            ? Parking.find(parkingQuery)
+                .populate('vehicle', 'carNumber model')
+                .populate('driverId', 'name')
+                .sort({ date: -1 })
+                .lean()
+            : Promise.resolve([]),
+        requestType === 'driver_services'
+            ? Attendance.find(attendanceQuery)
+                .select('vehicle driver pendingExpenses date createdAt')
+                .populate('vehicle', 'carNumber model')
+                .populate('driver', 'name')
+                .sort({ createdAt: -1 })
+                .lean()
+            : Promise.resolve([])
     ]);
 
     // Map parking records to maintenance format
@@ -3898,11 +3890,16 @@ const updateMaintenanceRecord = asyncHandler(async (req, res) => {
         if (paymentStatus && ['Paid', 'Due'].includes(paymentStatus)) targetDoc.paymentStatus = paymentStatus;
         if (paymentSource) targetDoc.paymentSource = paymentSource;
         if (currentKm) targetDoc.currentKm = Number(currentKm);
-        if (nextServiceKm) targetDoc.nextServiceKm = Number(nextServiceKm);
+        if (req.body.nextServiceKm !== undefined) {
+            targetDoc.nextServiceKm = (req.body.nextServiceKm !== '' && Number(req.body.nextServiceKm) > 0) ? Number(req.body.nextServiceKm) : undefined;
+        }
         if (status && ['Completed', 'Pending', 'Scheduled'].includes(status)) targetDoc.status = status;
         if (req.file) targetDoc.billPhoto = req.file.path;
 
         const updated = await targetDoc.save();
+        if (currentKm && updated.vehicle) {
+            await updateVehicleOdometerSafely(updated.vehicle, currentKm);
+        }
 
         if (updated.paymentStatus === 'Due') {
             await removeFinancialTransaction({
@@ -5512,7 +5509,8 @@ const getAdvances = asyncHandler(async (req, res) => {
             path: 'booking',
             select: 'clientCode clientName totalAmount advancePaid balanceDue travelStartDate travelEndDate'
         })
-        .sort({ date: -1 });
+        .sort({ date: -1 })
+        .lean();
 
     console.log(`[getAdvances] Found ${advances.length} records`);
 
@@ -6423,7 +6421,8 @@ const getParkingEntries = asyncHandler(async (req, res) => {
         .populate('vehicle', 'carNumber model')
         .populate('driverId', 'name mobile isFreelancer')
         .populate('createdBy', 'name')
-        .sort({ date: -1 });
+        .sort({ date: -1 })
+        .lean();
     res.json(parking);
 });
 
@@ -8098,45 +8097,48 @@ const getVehicleMonthlyDetails = asyncHandler(async (req, res) => {
         ]
     };
 
-    // 1. Get all active fleet vehicles
-    const vehicles = await Vehicle.find({
-        ...companyQuery,
-        isOutsideCar: { $ne: true },
-        status: { $ne: 'inactive' }
-    }).select('carNumber model fastagHistory');
-
-    // 2. Fetch all related data for the month concurrently
-    const [fuelData, maintenanceData, parkingData, attendanceData, borderTaxData, allAllowances, drsDuties] = await Promise.all([
+    // 1. Get all active fleet vehicles & 2. Fetch all related data for the month concurrently
+    const [vehicles, fuelData, maintenanceData, parkingData, attendanceData, borderTaxData, allAllowances, drsDuties] = await Promise.all([
+        Vehicle.find({
+            ...companyQuery,
+            isOutsideCar: { $ne: true },
+            status: { $ne: 'inactive' }
+        }).select('carNumber model fastagHistory').lean(),
         Fuel.find({
             ...companyQuery,
             date: { $gte: monthStart, $lte: monthEnd }
-        }),
+        }).lean(),
         Maintenance.find({
             ...companyQuery,
             billDate: { $gte: monthStart, $lte: monthEnd }
-        }),
+        }).lean(),
         Parking.find({
             ...companyQuery,
             date: { $gte: monthStart, $lte: monthEnd }
-        }).populate('driverId', 'isFreelancer'),
+        }).populate('driverId', 'isFreelancer').lean(),
         Attendance.find({
             ...companyQuery,
             date: { $gte: monthStartStr, $lte: monthEndStr },
             status: { $in: ['completed', 'incomplete'] }
-        }).populate('driver', 'name isFreelancer dailyWage salary overtime'),
+        }).select('vehicle driver date punchIn.km punchIn.time punchOut.km punchOut.time punchOut.allowanceTA punchOut.nightStayAmount outsideTrip.bonusAmount dailyWage pendingExpenses totalKM status')
+            .populate('driver', 'name isFreelancer dailyWage salary overtime')
+            .lean(),
         BorderTax.find({
             ...companyQuery,
             date: { $gte: monthStartStr, $lte: monthEndStr }
-        }),
+        }).lean(),
         Allowance.find({
             ...companyQuery,
             date: { $gte: monthStart, $lte: monthEnd }
-        }),
+        }).lean(),
         DRSDuty.find({
             ...companyQuery,
             date: { $gte: monthStart, $lte: monthEnd },
             status: { $ne: 'Cancelled' }
-        }).populate('vehicle', 'carNumber model type').populate('driver', 'name mobile')
+        }).select('vehicle driver date clientName duty itinerary revenue totalAmount bookingId customCarNumber customDriverName isOutsideCar')
+            .populate('vehicle', 'carNumber model type')
+            .populate('driver', 'name mobile')
+            .lean()
     ]);
 
     // PRE-CALCULATE DRIVER SALARIES to correctly attribute daily wage once per day across the whole fleet
@@ -8364,8 +8366,8 @@ const getVehicleMonthlyDetails = asyncHandler(async (req, res) => {
 
         // Process all service hub candidates
         const allCandidates = [
-            ...vMaintServices.map(m => ({ ...m.toObject(), type: 'maint' })),
-            ...vParkingServices.map(p => ({ ...p.toObject(), type: 'parking' }))
+            ...vMaintServices.map(m => ({ ...(m.toObject ? m.toObject() : m), type: 'maint' })),
+            ...vParkingServices.map(p => ({ ...(p.toObject ? p.toObject() : p), type: 'parking' }))
         ];
 
         allCandidates.forEach(s => {

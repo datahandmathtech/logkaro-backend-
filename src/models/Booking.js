@@ -242,6 +242,8 @@ const bookingSchema = new mongoose.Schema({
 
 bookingSchema.index({ company: 1, bookingDate: -1 });
 bookingSchema.index({ company: 1, bookingStatus: 1 });
+bookingSchema.index({ company: 1, createdAt: -1 });
+bookingSchema.index({ company: 1, travelStartDate: 1 });
 
 // Safety net: guest-paid fuel always reduces the balance, even if a controller
 // recomputed balanceDue as (total - advance) only. Never raises the balance.

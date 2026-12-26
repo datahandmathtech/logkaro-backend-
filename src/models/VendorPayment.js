@@ -6,6 +6,21 @@ const vendorPaymentSchema = new mongoose.Schema({
         ref: 'Company',
         required: true
     },
+    vendorRef: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'OutsideVendor',
+        default: null
+    },
+    voucherNumber: {
+        type: String,
+        trim: true,
+        default: ''
+    },
+    kind: {
+        type: String,
+        enum: ['payment', 'advance', 'receipt'],
+        default: 'payment'
+    },
     vendorName: {
         type: String,
         required: true,
@@ -65,5 +80,7 @@ const vendorPaymentSchema = new mongoose.Schema({
 
 vendorPaymentSchema.index({ company: 1, vendorName: 1, date: -1 });
 vendorPaymentSchema.index({ company: 1, date: -1 });
+vendorPaymentSchema.index({ company: 1, vendorRef: 1 });
+vendorPaymentSchema.index({ company: 1, voucherNumber: 1 });
 
 module.exports = mongoose.model('VendorPayment', vendorPaymentSchema);

@@ -63,6 +63,7 @@ const invoiceRoutes = require('./routes/invoiceRoutes');
 const bankRoutes = require('./routes/bankRoutes');
 const cashRoutes = require('./routes/cashRoutes');
 const corporateRoutes = require('./routes/corporateRoutes');
+const outsideFleetRoutes = require('./routes/outsideFleetRoutes');
 
 app.use('/api/auth', authRoutes);
 
@@ -98,6 +99,7 @@ app.use('/api/invoices', invoiceRoutes);
 app.use('/api/banks', bankRoutes);
 app.use('/api/cash', cashRoutes);
 app.use('/api/corporate', corporateRoutes);
+app.use('/api/outside-fleet', outsideFleetRoutes);
 
 app.get('/api/db-check', async (req, res) => {
     const status = mongoose.connection.readyState;

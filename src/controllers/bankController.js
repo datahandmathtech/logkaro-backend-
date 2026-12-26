@@ -181,6 +181,20 @@ const getBankTransactions = asyncHandler(async (req, res) => {
         fallbackPhotoField: 'receiptPhoto'
     });
 
+    // Preserve tour start/end dates from itinerary when missing, then drop bulky itinerary array (40% payload savings)
+    for (const tx of enrichedTransactions) {
+        const bkg = tx.bookingRef;
+        if (bkg && typeof bkg === 'object') {
+            if (!bkg.travelStartDate && Array.isArray(bkg.itinerary) && bkg.itinerary[0]?.date) {
+                bkg.travelStartDate = bkg.itinerary[0].date;
+            }
+            if (!bkg.travelEndDate && Array.isArray(bkg.itinerary) && bkg.itinerary.length > 1) {
+                bkg.travelEndDate = bkg.itinerary[bkg.itinerary.length - 1]?.date || null;
+            }
+            delete bkg.itinerary;
+        }
+    }
+
     res.json({
         stats: {
             totalIn,

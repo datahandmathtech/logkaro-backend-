@@ -10,17 +10,37 @@ const LedgerEntry = require('../models/LedgerEntry');
 const { DateTime } = require('luxon');
 const { enrichTransactionsWithSources, findMatchingSourceIdsForSearch } = require('../utils/transactionEnricher');
 
+const persistCustomCashCategory = async (companyId, rawCategory) => {
+    const clean = String(rawCategory || '').trim();
+    if (!clean || clean.toLowerCase() === 'all') return;
+    try {
+        await Company.updateOne(
+            { _id: companyId },
+            { $addToSet: { customCashCategories: clean } }
+        );
+    } catch (err) {
+        console.error('Error saving custom cash category:', err.message);
+    }
+};
+
 // @desc    Get all cash transactions with stats
 // @route   GET /api/cash/company/:companyId
 // @access  Private
 const getCashTransactions = asyncHandler(async (req, res) => {
     const { companyId } = req.params;
-    const { date, month, year, search, category } = req.query;
+    const { date, month, year, startDate, endDate, all, search, category } = req.query;
 
     let query = { company: companyId };
     let startOfPeriod = null;
 
-    if (date) {
+    if (all === 'true') {
+        // Cumulative All-Time view — no date bound
+    } else if (startDate && endDate) {
+        const start = DateTime.fromISO(startDate, { zone: 'Asia/Kolkata' }).startOf('day').toJSDate();
+        const end = DateTime.fromISO(endDate, { zone: 'Asia/Kolkata' }).endOf('day').toJSDate();
+        query.date = { $gte: start, $lte: end };
+        startOfPeriod = start;
+    } else if (date) {
         const startOfDay = DateTime.fromISO(date, { zone: 'Asia/Kolkata' }).startOf('day').toJSDate();
         const endOfDay = DateTime.fromISO(date, { zone: 'Asia/Kolkata' }).endOf('day').toJSDate();
         query.date = { $gte: startOfDay, $lte: endOfDay };
@@ -28,13 +48,13 @@ const getCashTransactions = asyncHandler(async (req, res) => {
     } else if (month && year) {
         const m = parseInt(month);
         const y = parseInt(year);
-        const startDate = DateTime.fromObject({ year: y, month: m, day: 1 }, { zone: 'Asia/Kolkata' }).startOf('month').toJSDate();
-        const endDate = DateTime.fromObject({ year: y, month: m, day: 1 }, { zone: 'Asia/Kolkata' }).endOf('month').toJSDate();
-        query.date = { $gte: startDate, $lte: endDate };
-        startOfPeriod = startDate;
+        const sDate = DateTime.fromObject({ year: y, month: m, day: 1 }, { zone: 'Asia/Kolkata' }).startOf('month').toJSDate();
+        const eDate = DateTime.fromObject({ year: y, month: m, day: 1 }, { zone: 'Asia/Kolkata' }).endOf('month').toJSDate();
+        query.date = { $gte: sDate, $lte: eDate };
+        startOfPeriod = sDate;
     }
 
-    if (category && category !== 'all') {
+    if (category && category.toLowerCase() !== 'all') {
         query.category = category;
     }
 
@@ -75,7 +95,7 @@ const getCashTransactions = asyncHandler(async (req, res) => {
         })
         : Promise.resolve([]);
 
-    const [transactions, priorAgg, company] = await Promise.all([
+    const [transactions, priorAgg, company, distinctCats] = await Promise.all([
         CashTransaction.find(query)
             .populate('bankAccount', 'bankName accountNumber')
             .populate('bookingRef', 'bookingId clientCode clientName travelStartDate travelEndDate itinerary')
@@ -85,7 +105,10 @@ const getCashTransactions = asyncHandler(async (req, res) => {
             .sort({ date: -1, createdAt: -1 })
             .lean(),
         priorPromise,
-        Company.findById(companyId)
+        Company.findById(companyId),
+        mongoose.Types.ObjectId.isValid(companyId)
+            ? CashTransaction.distinct('category', { company: new mongoose.Types.ObjectId(companyId) })
+            : Promise.resolve([])
     ]);
 
     // Helper to get IST date string YYYY-MM-DD
@@ -147,6 +170,26 @@ const getCashTransactions = asyncHandler(async (req, res) => {
         fallbackPhotoField: 'paymentScreenshot'
     });
 
+    const catSet = new Set();
+    for (const c of [...(company?.customCashCategories || []), ...(distinctCats || [])]) {
+        const clean = String(c || '').trim();
+        if (clean && clean.toLowerCase() !== 'all') catSet.add(clean);
+    }
+
+    // Preserve tour start/end dates from itinerary when missing, then drop bulky itinerary array
+    for (const tx of enrichedTransactions) {
+        const bkg = tx.bookingRef;
+        if (bkg && typeof bkg === 'object') {
+            if (!bkg.travelStartDate && Array.isArray(bkg.itinerary) && bkg.itinerary[0]?.date) {
+                bkg.travelStartDate = bkg.itinerary[0].date;
+            }
+            if (!bkg.travelEndDate && Array.isArray(bkg.itinerary) && bkg.itinerary.length > 1) {
+                bkg.travelEndDate = bkg.itinerary[bkg.itinerary.length - 1]?.date || null;
+            }
+            delete bkg.itinerary;
+        }
+    }
+
     res.json({
         stats: {
             openingBalance,
@@ -156,6 +199,7 @@ const getCashTransactions = asyncHandler(async (req, res) => {
             closingBalance,
             currentBalance: cashBalance
         },
+        availableCategories: Array.from(catSet).sort((a, b) => a.localeCompare(b)),
         transactions: enrichedTransactions
     });
 });
@@ -221,6 +265,8 @@ const addCashTransaction = asyncHandler(async (req, res) => {
         driverName: driverName || '',
         createdBy: req.user._id
     });
+
+    await persistCustomCashCategory(company, tx.category);
 
     // Update company cash balance
     const comp = await Company.findById(company);
@@ -604,7 +650,10 @@ const updateCashTransaction = asyncHandler(async (req, res) => {
 
     if (description !== undefined) tx.description = description;
     if (vendorName !== undefined) tx.vendorName = String(vendorName || '').trim();
-    if (category !== undefined) tx.category = category;
+    if (category !== undefined) {
+        tx.category = category;
+        await persistCustomCashCategory(tx.company, category);
+    }
     if (reference !== undefined) tx.reference = reference;
     if (receiptPhoto !== undefined) tx.receiptPhoto = receiptPhoto;
     if (guestName !== undefined) tx.guestName = guestName;
@@ -704,12 +753,36 @@ const deleteCashTransaction = asyncHandler(async (req, res) => {
     res.json({ message: 'Cash transaction deleted successfully' });
 });
 
+// @desc    Add a custom Cash Book category for the company
+// @route   POST /api/cash/categories
+// @access  Private/Admin/Executive
+const addCashCategory = asyncHandler(async (req, res) => {
+    const companyId = req.tenantFilter?.company || req.body.company || req.body.companyId;
+    const clean = String(req.body.category || '').trim();
+    if (!companyId || !clean) {
+        res.status(400);
+        throw new Error('Company and category name are required');
+    }
+    if (clean.toLowerCase() === 'all') {
+        res.status(400);
+        throw new Error('"All" is reserved');
+    }
+    await persistCustomCashCategory(companyId, clean);
+    const comp = await Company.findById(companyId).select('customCashCategories').lean();
+    res.status(201).json({
+        success: true,
+        category: clean,
+        customCashCategories: comp?.customCashCategories || [clean]
+    });
+});
+
 module.exports = {
     getCashTransactions,
     addCashTransaction,
     depositCashToBank,
     withdrawCashFromBank,
     updateCashTransaction,
-    deleteCashTransaction
+    deleteCashTransaction,
+    addCashCategory
 };
 

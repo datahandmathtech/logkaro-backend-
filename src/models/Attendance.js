@@ -144,5 +144,9 @@ attendanceSchema.index({ company: 1, date: 1 });
 attendanceSchema.index({ date: 1 });
 attendanceSchema.index({ vehicle: 1, status: 1, date: -1 });
 attendanceSchema.index({ eventId: 1 });
+attendanceSchema.index({ company: 1, vehicle: 1, date: -1, createdAt: -1 });
+attendanceSchema.index({ company: 1, status: 1, createdAt: -1 });
+attendanceSchema.index({ company: 1, 'pendingExpenses.type': 1, createdAt: -1 });
+attendanceSchema.index({ driver: 1, status: 1, date: -1 });
 
 module.exports = mongoose.model('Attendance', attendanceSchema);

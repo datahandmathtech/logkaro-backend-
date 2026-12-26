@@ -215,5 +215,6 @@ const leadSchema = new mongoose.Schema({
 });
 
 leadSchema.index({ company: 1, createdAt: -1 });
+leadSchema.index({ company: 1, status: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Lead', leadSchema);

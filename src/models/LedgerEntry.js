@@ -54,5 +54,6 @@ const ledgerEntrySchema = new mongoose.Schema({
 // Index for fast queries
 ledgerEntrySchema.index({ client: 1, date: -1 });
 ledgerEntrySchema.index({ company: 1, date: -1 });
+ledgerEntrySchema.index({ referenceId: 1, type: 1 });
 
 module.exports = mongoose.model('LedgerEntry', ledgerEntrySchema);

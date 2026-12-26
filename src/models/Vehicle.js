@@ -162,6 +162,59 @@ const vehicleSchema = new mongoose.Schema({
         enum: ['Fix Basis', 'Daily Basis'],
         default: 'Fix Basis'
     },
+    // Outside Fleet Command V3 fields
+    vendorRef: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'OutsideVendor',
+        default: null
+    },
+    category: {
+        type: String,
+        trim: true,
+        default: ''
+    },
+    provider: {
+        type: String,
+        trim: true,
+        default: ''
+    },
+    driverMobile: {
+        type: String,
+        trim: true,
+        default: ''
+    },
+    carTypeName: {
+        type: String,
+        trim: true,
+        default: ''
+    },
+    tourType: {
+        type: String,
+        trim: true,
+        default: ''
+    },
+    cardRate: {
+        type: Number,
+        default: null
+    },
+    sellAmount: {
+        type: Number,
+        default: 0
+    },
+    revenue: {
+        type: Number,
+        default: null
+    },
+    billRef: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'VendorBill',
+        default: null
+    },
+    sellVoucherNumber: {
+        type: String,
+        trim: true,
+        default: ''
+    },
     // Advanced Billing
     billingDetails: {
         serviceName: { type: String },
@@ -221,5 +274,10 @@ vehicleSchema.virtual('documentStatuses').get(function () {
 // Indexes for performance optimization
 vehicleSchema.index({ eventId: 1 });
 vehicleSchema.index({ currentDriver: 1 });
+vehicleSchema.index({ company: 1, billRef: 1 });
+vehicleSchema.index({ vendorRef: 1 });
+vehicleSchema.index({ company: 1, isOutsideCar: 1, status: 1 });
+vehicleSchema.index({ company: 1, isOutsideCar: 1, vendorRef: 1 });
+vehicleSchema.index({ company: 1, isOutsideCar: 1, transactionType: 1, sellVoucherNumber: 1 });
 
 module.exports = mongoose.model('Vehicle', vehicleSchema);
