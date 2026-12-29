@@ -94,6 +94,8 @@ console.log('--- ADMIN CONTROLLER LOADED (V1.1) ---');
 /* --- PERFORMANCE CACHE --- */
 const DASHBOARD_CACHE = require('../utils/cache');
 const CACHE_TTL = 10 * 60 * 1000; // 10 mins cache for heavy financial stats
+const LAST_OUTSIDE_HEAL = new Map();
+const OUTSIDE_HEAL_COOLDOWN_MS = 5 * 60 * 1000;
 
 // @desc    Create a new driver
 // @route   POST /api/admin/drivers
@@ -1112,9 +1114,14 @@ const getAllVehicles = asyncHandler(async (req, res) => {
             mergedQuery.status = 'active';
         }
 
-        logToFile(`getAllVehicles - Query: ${JSON.stringify(mergedQuery)}`);
-
-        let vehicles = await Vehicle.find(mergedQuery)
+        const wantLite = req.query.lite === 'true' || req.query.lite === '1';
+        let vehicleQuery = Vehicle.find(mergedQuery);
+        if (wantLite) {
+            vehicleQuery = vehicleQuery.select('-fastagHistory -documents -__v');
+        } else if (type === 'outside' || type === 'event_all') {
+            vehicleQuery = vehicleQuery.select('-fastagHistory -__v');
+        }
+        let vehicles = await vehicleQuery
             .populate('currentDriver', 'name mobile isFreelancer')
             .sort({ carNumber: 1 })
             .lean();
@@ -1192,7 +1199,9 @@ const getAllVehicles = asyncHandler(async (req, res) => {
 
             // Self-heal missing non-event outside vehicles from active Bookings if wiped
             const nonEventOutCount = vehicles.filter(v => !v.eventId && !fleetNormSet.has(normalizePlate(v.carNumber?.split('#')[0] || ''))).length;
-            if (nonEventOutCount <= 2) {
+            const lastHealAt = LAST_OUTSIDE_HEAL.get(String(companyId)) || 0;
+            if (nonEventOutCount <= 2 && (Date.now() - lastHealAt > OUTSIDE_HEAL_COOLDOWN_MS)) {
+                LAST_OUTSIDE_HEAL.set(String(companyId), Date.now());
                 try {
                     const { syncOutsideCarFromDuty } = require('../utils/outsideCarSync');
                     const activeBkgs = await Booking.find({
@@ -6765,8 +6774,10 @@ const getStaffAttendanceReports = asyncHandler(async (req, res) => {
         let attendance = [];
 
         // Only fetch the full attendance log if we aren't generating a specific report
+        const includePhotos = req.query.includePhotos === 'true';
         if (!isReportRequested) {
             attendance = await StaffAttendance.find(query)
+                .select(includePhotos ? '-__v' : '-punchIn.photo -punchOut.photo -selfie -__v')
                 .populate('staff', 'name mobile salary monthlyLeaveAllowance')
                 .sort({ date: -1 })
                 .limit(500)
@@ -6870,7 +6881,7 @@ const getStaffAttendanceReports = asyncHandler(async (req, res) => {
                     endDate: { $gte: startStrQuery }
                 }).lean(),
                 StaffAttendance.find(attQuery)
-                    .select((!includeAttendance && !targetStaffId) ? '-punchIn.photo -punchOut.photo' : '')
+                    .select((!includeAttendance || !includePhotos) ? '-punchIn.photo -punchOut.photo -selfie -__v' : '-__v')
                     .populate('staff', 'name mobile')
                     .lean(),
                 Advance.find({

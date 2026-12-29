@@ -98,7 +98,7 @@ const getCashTransactions = asyncHandler(async (req, res) => {
     const [transactions, priorAgg, company, distinctCats] = await Promise.all([
         CashTransaction.find(query)
             .populate('bankAccount', 'bankName accountNumber')
-            .populate('bookingRef', 'bookingId clientCode clientName travelStartDate travelEndDate itinerary')
+            .populate('bookingRef', 'bookingId clientCode clientName travelStartDate travelEndDate itinerary.date')
             .populate('leadRef', 'leadId clientCode clientName travelStartDate travelEndDate')
             .populate('driverRef', 'name mobile')
             .populate('createdBy', 'name')

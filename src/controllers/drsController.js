@@ -56,7 +56,11 @@ const sortDutiesChronologically = (list) => {
 // @route   GET /api/drs/:companyId
 // @access  Private/AdminOrExecutive
 const getDRSDuties = asyncHandler(async (req, res) => {
-    const { date, from, to, view, search } = req.query;
+    const { date, from, to, startDate, endDate, view, search, slim, includeSlipPhotos } = req.query;
+    const effectiveFrom = from || startDate;
+    const effectiveTo = to || endDate;
+    const isSlim = slim === 'true' || slim === '1';
+    const wantSlipPhotos = includeSlipPhotos === 'true' || includeSlipPhotos === '1';
     let query = { company: req.params.companyId };
 
     if (view === 'today-tomorrow') {
@@ -74,10 +78,10 @@ const getDRSDuties = asyncHandler(async (req, res) => {
         query.date = { $gte: startToday };
     } else if (view === 'all') {
         // No date restriction
-    } else if (from && to) {
+    } else if (effectiveFrom && effectiveTo) {
         const { DateTime } = require('luxon');
-        const fromStr = typeof from === 'string' ? from.split('T')[0] : new Date(from).toISOString().split('T')[0];
-        const toStr = typeof to === 'string' ? to.split('T')[0] : new Date(to).toISOString().split('T')[0];
+        const fromStr = typeof effectiveFrom === 'string' ? effectiveFrom.split('T')[0] : new Date(effectiveFrom).toISOString().split('T')[0];
+        const toStr = typeof effectiveTo === 'string' ? effectiveTo.split('T')[0] : new Date(effectiveTo).toISOString().split('T')[0];
         const startDT = DateTime.fromISO(fromStr, { zone: 'Asia/Kolkata' }).startOf('day').minus({ hours: 6 }).toJSDate();
         const endDT = DateTime.fromISO(toStr, { zone: 'Asia/Kolkata' }).endOf('day').toJSDate();
         query.date = {
@@ -111,19 +115,28 @@ const getDRSDuties = asyncHandler(async (req, res) => {
         ];
     }
 
-    const duties = await DRSDuty.find(query)
+    let drsQuery = DRSDuty.find(query)
         .populate('driver', 'name mobile')
         .populate('vehicle', 'carNumber model type brand ownerName isOutsideCar buyAmount')
         .populate('leadId', 'clientName leadId status totalAmount')
-        .populate('bookingRef', 'bookingId clientCode clientName totalAmount advancePaid guestFuelFilled guestFuelAmount balanceDue bookingStatus paymentStatus travelStartDate travelEndDate vehicleType client')
+        .populate('bookingRef', isSlim
+            ? 'bookingId clientCode clientName totalAmount advancePaid guestFuelFilled guestFuelAmount balanceDue bookingStatus paymentStatus travelStartDate travelEndDate vehicleType'
+            : 'bookingId clientCode clientName totalAmount advancePaid guestFuelFilled guestFuelAmount balanceDue bookingStatus paymentStatus travelStartDate travelEndDate vehicleType client');
+
+    if (isSlim && !wantSlipPhotos) {
+        drsQuery = drsQuery.select('-dutySlip.startKmPhoto -dutySlip.endKmPhoto -dutySlip.guestSignature -dutySlip.photos -dutySlip.signature -__v');
+    }
+
+    const duties = await drsQuery
         .sort({ date: 1, time: 1 })
         .lean();
 
-    // Fetch minimal booking itinerary only for duties missing vendor info on the duty/vehicle itself
+    // Fetch minimal booking itinerary only for outside duties genuinely missing vendor info
     const missingVendorBookingIds = [];
     const seenMissingBkg = new Set();
     for (const d of duties) {
         if (d.vehicle && !d.vehicle.isOutsideCar) continue;
+        if (!d.isOutsideCar && (!d.customCarNumber || d.customCarNumber !== 'OUTSIDE-CAR') && !d.vehicle) continue;
         if (!d.vendorName && !d.ownerName && !d.vehicle?.ownerName && d.bookingRef?._id) {
             const bid = String(d.bookingRef._id);
             if (!seenMissingBkg.has(bid)) {

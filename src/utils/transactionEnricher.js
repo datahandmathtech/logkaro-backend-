@@ -98,7 +98,7 @@ const enrichTransactionsWithSources = async (transactions = [], options = {}) =>
             : [],
         idsByType.Fastag.size > 0
             ? Vehicle.find({ 'fastagHistory._id': { $in: toObjIds(idsByType.Fastag) } })
-                .select('carNumber fastagHistory')
+                .select('carNumber fastagHistory._id fastagHistory.receiptPhoto')
                 .lean()
             : [],
         idsByType.Expense.size > 0

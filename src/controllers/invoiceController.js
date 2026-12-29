@@ -9,16 +9,26 @@ const { getNextSequence } = require('../models/Sequence');
 // Helper to round currency
 const round2 = (num) => Math.round((Number(num) + Number.EPSILON) * 100) / 100;
 
+const LAST_INVOICE_RESEQ = new Map();
+const INVOICE_RESEQ_COOLDOWN_MS = 5 * 60 * 1000;
+
 /**
  * Re-sequences all invoices for a company strictly in chronological order of invoiceDate.
  * If invoice dates are equal, secondary sort is by createdAt.
  * Earlier dates receive smaller invoice numbers.
  */
-const resequenceCompanyInvoices = async (companyId) => {
+const resequenceCompanyInvoices = async (companyId, force = false) => {
     try {
         if (!companyId) return;
+        const cKey = String(companyId);
+        if (!force && (Date.now() - (LAST_INVOICE_RESEQ.get(cKey) || 0) < INVOICE_RESEQ_COOLDOWN_MS)) {
+            return;
+        }
+        LAST_INVOICE_RESEQ.set(cKey, Date.now());
         const allInvoices = await Invoice.find({ company: companyId })
-            .sort({ invoiceDate: 1, createdAt: 1 });
+            .select('_id invoiceNumber invoiceDate booking billTo')
+            .sort({ invoiceDate: 1, createdAt: 1 })
+            .lean();
 
         if (!allInvoices || allInvoices.length === 0) return;
 
@@ -290,7 +300,7 @@ const createInvoice = asyncHandler(async (req, res) => {
         );
     }
 
-    await resequenceCompanyInvoices(companyId);
+    await resequenceCompanyInvoices(companyId, true);
     const finalizedInvoice = await Invoice.findById(invoice._id);
     res.status(201).json(finalizedInvoice || invoice);
 });
@@ -501,20 +511,40 @@ const getInvoices = asyncHandler(async (req, res) => {
         }
     }
 
-    const [invoices, total, allMatching] = await Promise.all([
-        Invoice.find(query)
-            .populate('booking', 'bookingId clientCode travelStartDate travelEndDate vehicleType clientName mobileNumber totalAmount advancePaid balanceDue gstMode gstRate')
-            .populate('client', 'name mobile balance')
-            .populate('company', 'name gstNumber logoUrl ownerName whatsappNumber')
-            .sort({ invoiceDate: -1, invoiceNumber: -1, createdAt: -1 })
-            .limit(Number(limit))
-            .skip((Number(page) - 1) * Number(limit))
-            .lean(),
-        Invoice.countDocuments(query),
-        Invoice.find({ company: companyId })
-            .select('status totalAmount advanceAdjusted netPayable totalTaxAmount')
-            .lean()
-    ]);
+    const hasFilter = Boolean((status && status !== 'All') || search || startDate || endDate);
+    const limitNum = Number(limit) || 500;
+    const pageNum = Number(page) || 1;
+
+    let invoicesQuery = Invoice.find(query)
+        .populate('booking', 'bookingId clientCode travelStartDate travelEndDate vehicleType clientName mobileNumber totalAmount advancePaid balanceDue gstMode gstRate')
+        .populate('client', 'name mobile balance')
+        .populate('company', 'name gstNumber ownerName whatsappNumber')
+        .sort({ invoiceDate: -1, invoiceNumber: -1, createdAt: -1 })
+        .limit(limitNum)
+        .skip((pageNum - 1) * limitNum)
+        .lean();
+
+    let invoices, total, allMatching;
+    if (!hasFilter && pageNum === 1) {
+        invoices = await invoicesQuery;
+        if (invoices.length < limitNum) {
+            total = invoices.length;
+            allMatching = invoices;
+        } else {
+            [total, allMatching] = await Promise.all([
+                Invoice.countDocuments(query),
+                Invoice.find({ company: companyId }).select('status totalAmount advanceAdjusted netPayable totalTaxAmount').lean()
+            ]);
+        }
+    } else {
+        [invoices, total, allMatching] = await Promise.all([
+            invoicesQuery,
+            Invoice.countDocuments(query),
+            Invoice.find({ company: companyId })
+                .select('status totalAmount advanceAdjusted netPayable totalTaxAmount')
+                .lean()
+        ]);
+    }
 
     const kpiSummary = {
         totalInvoices: allMatching.length,
@@ -644,7 +674,7 @@ const deleteInvoice = asyncHandler(async (req, res) => {
     }
 
     await invoice.deleteOne();
-    await resequenceCompanyInvoices(invoice.company);
+    await resequenceCompanyInvoices(invoice.company, true);
     res.json({ message: 'Invoice removed successfully' });
 
 });
@@ -703,7 +733,7 @@ const updateInvoice = asyncHandler(async (req, res) => {
     }
     
     await invoice.save();
-    await resequenceCompanyInvoices(invoice.company);
+    await resequenceCompanyInvoices(invoice.company, true);
     const refreshed = await Invoice.findById(invoice._id) || invoice;
     res.json(refreshed);
 });

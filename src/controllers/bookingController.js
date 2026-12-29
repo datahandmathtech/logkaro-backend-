@@ -84,15 +84,15 @@ const getBookings = asyncHandler(async (req, res) => {
 
     const bookings = isCompact
         ? await Booking.find(query)
-            .select('bookingId clientCode clientName guestName bookingStatus status client lead totalAmount packagePrice advancePaid balanceDue guestFuelFilled guestFuelAmount mobileNumber vehicleType travelStartDate travelEndDate paymentStatus createdAt')
+            .select('bookingId clientCode clientName guestName bookingStatus status client lead totalAmount packagePrice advancePaid balanceDue guestFuelFilled guestFuelAmount mobileNumber vehicleType travelStartDate travelEndDate bookingDate leadDate advanceDate source paymentStatus createdAt')
             .sort({ createdAt: -1 })
             .lean()
         : await Booking.find(query)
-            .populate('lead', 'leadId status totalAmount remarksHistory specialRemarks vehicleMatrix vehicleMatrices clientName mobileNumber')
+            .populate('lead', 'leadId status totalAmount clientName mobileNumber')
             .populate('client', 'name mobile balance')
             .populate({
                 path: 'drsDuties',
-                select: 'date dayNo carType customCarNumber driver customDriverName driverMobile vehicle vendorName ownerName vendorPayout isOutsideCar status stayType outsideVehicleRef',
+                select: 'date dayNo carIndex carType customCarNumber driver customDriverName driverMobile vehicle vendorName ownerName vendorPayout isOutsideCar status stayType outsideVehicleRef duty itinerary sightseeing route time pickupTime isApg pickupPoint hotel hotelName revenue km tripType',
                 populate: [
                     { path: 'driver', select: 'name mobile phone' },
                     { path: 'vehicle', select: 'carNumber model type' }
@@ -167,8 +167,8 @@ const getBookingById = asyncHandler(async (req, res) => {
         .populate({
             path: 'drsDuties',
             populate: [
-                { path: 'driver', select: 'name phone' },
-                { path: 'vehicle', select: 'carNumber model' }
+                { path: 'driver', select: 'name mobile phone' },
+                { path: 'vehicle', select: 'carNumber model type' }
             ]
         })
         .lean();
